@@ -312,18 +312,20 @@ function keyColor(method: string) {
   return "#6b7280";
 }
 
-/** Rút gọn URL để hiển thị: chỉ lấy host + tên file cuối */
+/** Rút gọn URL: host + 2 segment cuối của path để phân biệt các link giống nhau */
 function shortUrl(url: string): string {
   try {
     const u = new URL(url);
     const host = u.hostname.replace(/^www\./, "");
     const parts = u.pathname.split("/").filter(Boolean);
-    const file = parts[parts.length - 1] || "";
-    // Nếu file quá dài, cắt bớt
-    const shortFile = file.length > 28 ? file.slice(0, 12) + "…" + file.slice(-10) : file;
-    return host + (shortFile ? "/" + shortFile : u.pathname);
+    // Lấy tối đa 2 segment cuối để phân biệt (vd: VTV1_HD/index.m3u8)
+    const tail = parts.slice(-2).join("/");
+    if (!tail) return host;
+    // Cắt bớt nếu quá dài
+    const shortTail = tail.length > 32 ? tail.slice(0, 14) + "…" + tail.slice(-12) : tail;
+    return host + "/" + shortTail;
   } catch {
-    return url.slice(0, 40);
+    return url.slice(0, 45);
   }
 }
 
@@ -516,9 +518,8 @@ function NativeBrowser() {
         userAgent="Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
       />
 
-      {/* Panel */}
-      <View style={[styles.panelWrapper, { paddingBottom: insets.bottom + 62 }]}>
-        <Animated.View style={[styles.panel, { height: panelHeight, backgroundColor: colors.card, borderColor: colors.border }]}>
+      {/* Panel — in flex flow, không overlay WebView */}
+      <Animated.View style={[styles.panel, { height: panelHeight, backgroundColor: colors.card, borderColor: colors.border }]}>
           {/* Tabs */}
           <View style={[styles.tabRow, { borderBottomColor: colors.border }]}>
             {(["streams", "keys"] as const).map((tab) => {
@@ -540,7 +541,7 @@ function NativeBrowser() {
               data={links}
               keyExtractor={(item) => item.url}
               style={{ flex: 1 }}
-              contentContainerStyle={{ padding: 10, gap: 8, paddingBottom: 20 }}
+              contentContainerStyle={{ padding: 10, gap: 8, paddingBottom: insets.bottom + 70 }}
               showsVerticalScrollIndicator={false}
               ListEmptyComponent={<Text style={[styles.emptyHint, { color: colors.mutedForeground }]}>Chưa bắt được stream nào — hãy nhấn play video</Text>}
               renderItem={({ item }) => {
@@ -570,7 +571,7 @@ function NativeBrowser() {
 
           {/* Keys list */}
           {activeTab === "keys" && (
-            <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 10, gap: 10, paddingBottom: 20 }} showsVerticalScrollIndicator={false}>
+            <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 10, gap: 10, paddingBottom: insets.bottom + 70 }} showsVerticalScrollIndicator={false}>
               {keys.length === 0 && (
                 <Text style={[styles.emptyHint, { color: colors.mutedForeground }]}>Chưa bắt được key — stream mã hoá sẽ tự động bắt key khi play</Text>
               )}
@@ -622,7 +623,6 @@ function NativeBrowser() {
             </ScrollView>
           )}
         </Animated.View>
-      </View>
     </View>
   );
 }
@@ -647,14 +647,6 @@ const styles = StyleSheet.create({
   badge: { minWidth: 20, height: 20, borderRadius: 10, alignItems: "center", justifyContent: "center", paddingHorizontal: 5 },
   badgeText: { color: "#fff", fontFamily: "Inter_700Bold", fontSize: 11 },
 
-  panelWrapper: { position: "absolute", bottom: 0, left: 0, right: 0 },
-  panelPill: {
-    flexDirection: "row", alignItems: "center", gap: 8,
-    marginHorizontal: 16, marginBottom: 8,
-    paddingHorizontal: 16, paddingVertical: 10, borderRadius: 24,
-    shadowColor: "#000", shadowOffset: { width: 0, height: 2 }, shadowOpacity: 0.25, shadowRadius: 6, elevation: 4,
-  },
-  panelPillText: { flex: 1, color: "#fff", fontFamily: "Inter_600SemiBold", fontSize: 14 },
   panel: { borderTopWidth: StyleSheet.hairlineWidth, overflow: "hidden" },
 
   tabRow: { flexDirection: "row", borderBottomWidth: StyleSheet.hairlineWidth },
