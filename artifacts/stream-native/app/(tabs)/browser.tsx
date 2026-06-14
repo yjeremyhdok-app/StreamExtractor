@@ -168,6 +168,13 @@ const INJECTED_JS = `
       try {
         if (xhr.responseType === '' || xhr.responseType === 'text') scanText(xhr.responseText, _url);
       } catch(e) {}
+      // License server detection (FairPlay/Widevine)
+      try {
+        var ul = _url.toLowerCase();
+        if (_url && (ul.indexOf('license') !== -1 || ul.indexOf('fps') !== -1 || ul.indexOf('fairplay') !== -1 || ul.indexOf('drm') !== -1 || ul.indexOf('keydelivery') !== -1 || ul.indexOf('widevine') !== -1)) {
+          post({ type: 'fps_license', url: _url, status: xhr.status });
+        }
+      } catch(e2) {}
     });
     return xhr;
   }
@@ -183,6 +190,13 @@ const INJECTED_JS = `
     var p = origFetch.apply(this, arguments);
     p.then(function(res) {
       try { var clone = res.clone(); clone.text().then(function(t){ scanText(t, url); }).catch(function(){}); } catch(e) {}
+      // License server detection via fetch
+      try {
+        var ul = url.toLowerCase();
+        if (url && (ul.indexOf('license') !== -1 || ul.indexOf('fps') !== -1 || ul.indexOf('fairplay') !== -1 || ul.indexOf('drm') !== -1 || ul.indexOf('keydelivery') !== -1 || ul.indexOf('widevine') !== -1)) {
+          post({ type: 'fps_license', url: url, status: res.status });
+        }
+      } catch(e2) {}
     }).catch(function(){});
     return p;
   };
@@ -393,37 +407,6 @@ const INJECTED_JS = `
       };
     }
 
-    // Intercept XHR to capture FairPlay license server requests/responses
-    var OrigXHR = window.XMLHttpRequest;
-    window.XMLHttpRequest = function() {
-      var xhr = new OrigXHR();
-      var _method = '', _url = '';
-      var origOpen = xhr.open.bind(xhr);
-      xhr.open = function(method, url) {
-        _method = method; _url = String(url);
-        return origOpen.apply(this, arguments);
-      };
-      var origSend = xhr.send.bind(xhr);
-      xhr.send = function(body) {
-        // Watch for FairPlay license server responses
-        xhr.addEventListener('load', function() {
-          try {
-            if (_url && (_url.indexOf('license') !== -1 || _url.indexOf('fps') !== -1 || _url.indexOf('fairplay') !== -1 || _url.indexOf('drm') !== -1 || _url.indexOf('keydelivery') !== -1)) {
-              var ckc = '';
-              if (xhr.response instanceof ArrayBuffer) {
-                ckc = Array.from(new Uint8Array(xhr.response)).slice(0,8).map(function(b){ return ('0'+b.toString(16)).slice(-2); }).join('') + '...';
-              }
-              post({ type: 'fps_license', url: _url, status: xhr.status, ckcPreview: ckc });
-            }
-          } catch(ex) {}
-        });
-        return origSend.apply(this, arguments);
-      };
-      return xhr;
-    };
-    // Copy static XHR props
-    Object.setPrototypeOf(window.XMLHttpRequest, OrigXHR);
-    window.XMLHttpRequest.prototype = OrigXHR.prototype;
   } catch(e) {}
 
   // ── 8. MSE — Media Source Extensions (bắt link ẩn qua SourceBuffer) ──
