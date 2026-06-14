@@ -1,7 +1,7 @@
 import React, { useRef, useState, useCallback } from "react";
 import {
   View, Text, StyleSheet, TextInput, TouchableOpacity,
-  FlatList, Platform, ActivityIndicator, Animated, ScrollView,
+  FlatList, Platform, ActivityIndicator, Animated, ScrollView, Dimensions,
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Feather } from "@expo/vector-icons";
@@ -30,6 +30,7 @@ const INJECTED_JS = `
 
   var detectedStreams = new Set();
   var detectedKeyUris = new Set();
+  var mseSegmentBases = new Set();
 
   function post(msg) {
     try { window.ReactNativeWebView.postMessage(JSON.stringify(msg)); } catch(e) {}
@@ -39,15 +40,27 @@ const INJECTED_JS = `
   function isStream(url) {
     if (!url || typeof url !== 'string' || url.length < 10 || url.indexOf('http') !== 0) return false;
     var l = url.toLowerCase();
-    return l.indexOf('.m3u8') !== -1 || l.indexOf('.mpd') !== -1 || l.indexOf('.flv') !== -1
-      || (l.indexOf('manifest') !== -1) || (l.indexOf('playlist') !== -1 && l.indexOf('.js') === -1);
+    // strip query/hash for extension check
+    var path = l.split('?')[0].split('#')[0];
+    return path.indexOf('.m3u8') !== -1 || path.indexOf('.mpd') !== -1
+      || path.indexOf('.flv') !== -1 || path.indexOf('.mp4') !== -1
+      || path.indexOf('.ts') !== -1 || path.indexOf('.webm') !== -1
+      || (l.indexOf('manifest') !== -1 && l.indexOf('.js') === -1)
+      || (l.indexOf('playlist') !== -1 && l.indexOf('.js') === -1)
+      || l.indexOf('/hls/') !== -1 || l.indexOf('/dash/') !== -1
+      || l.indexOf('/stream/') !== -1 || l.indexOf('segment') !== -1
+      || l.indexOf('chunklist') !== -1 || l.indexOf('live.m3u8') !== -1;
   }
 
   function streamType(url) {
-    var l = url.toLowerCase();
+    var l = url.toLowerCase().split('?')[0];
     if (l.indexOf('.m3u8') !== -1) return 'm3u8';
     if (l.indexOf('.mpd') !== -1) return 'dash';
     if (l.indexOf('.flv') !== -1) return 'flv';
+    if (l.indexOf('.mp4') !== -1) return 'mp4';
+    if (l.indexOf('.ts') !== -1) return 'm3u8';
+    if (l.indexOf('.webm') !== -1) return 'webm';
+    if (l.indexOf('manifest') !== -1) return 'dash';
     return 'stream';
   }
 
@@ -212,7 +225,60 @@ const INJECTED_JS = `
     }
   } catch(e) {}
 
-  // ── 8. DOM scan ──
+  // ── 8. MSE — Media Source Extensions (bắt link ẩn qua SourceBuffer) ──
+  try {
+    if (window.MediaSource) {
+      var origAddSourceBuffer = MediaSource.prototype.addSourceBuffer;
+      MediaSource.prototype.addSourceBuffer = function(mime) {
+        var sb = origAddSourceBuffer.apply(this, arguments);
+        var origAppend = sb.appendBuffer.bind(sb);
+        sb.appendBuffer = function(data) {
+          try {
+            // Scan ArrayBuffer for URLs
+            var text = new TextDecoder('utf-8', { fatal: false }).decode(
+              data instanceof ArrayBuffer ? data : data.buffer
+            );
+            scanText(text, window.location.href);
+          } catch(e) {}
+          return origAppend(data);
+        };
+        return sb;
+      };
+    }
+  } catch(e) {}
+
+  // ── 9. URL.createObjectURL — bắt MediaSource blob: URLs ──
+  try {
+    var origCreateObjectURL = URL.createObjectURL.bind(URL);
+    URL.createObjectURL = function(obj) {
+      var blobUrl = origCreateObjectURL(obj);
+      if (obj instanceof MediaSource) {
+        post({ type: 'mse_notice', message: 'Trang dùng MSE — đang theo dõi SourceBuffer segments...' });
+      }
+      return blobUrl;
+    };
+  } catch(e) {}
+
+  // ── 10. WebSocket — một số stream dùng WS ──
+  try {
+    var OrigWS = window.WebSocket;
+    window.WebSocket = function(url, protocols) {
+      var u = String(url);
+      if (u.indexOf('ws') === 0) {
+        var httpUrl = u.replace(/^ws:/, 'http:').replace(/^wss:/, 'https:');
+        sendStream(httpUrl);
+        post({ type: 'stream', url: httpUrl, kind: 'ws' });
+      }
+      return protocols ? new OrigWS(url, protocols) : new OrigWS(url);
+    };
+    window.WebSocket.prototype = OrigWS.prototype;
+    window.WebSocket.CONNECTING = OrigWS.CONNECTING;
+    window.WebSocket.OPEN = OrigWS.OPEN;
+    window.WebSocket.CLOSING = OrigWS.CLOSING;
+    window.WebSocket.CLOSED = OrigWS.CLOSED;
+  } catch(e) {}
+
+  // ── 11. DOM scan ──
   function scanDOM() {
     document.querySelectorAll('video,source').forEach(function(el) {
       var src = el.src || el.getAttribute('src') || el.getAttribute('data-src') || '';
@@ -353,7 +419,8 @@ function NativeBrowser() {
     Animated.spring(panelAnim, { toValue: to, useNativeDriver: false, tension: 80, friction: 12 }).start();
   };
 
-  const panelHeight = panelAnim.interpolate({ inputRange: [0, 1], outputRange: [0, 300] });
+  const SCREEN_HEIGHT = Dimensions.get("window").height;
+  const panelHeight = panelAnim.interpolate({ inputRange: [0, 1], outputRange: [0, Math.round(SCREEN_HEIGHT * 0.52)] });
 
   const copyText = async (text: string, label?: string) => {
     if (!text) return;
@@ -434,7 +501,7 @@ function NativeBrowser() {
       />
 
       {/* Panel */}
-      <View style={[styles.panelWrapper, { paddingBottom: insets.bottom + 58 }]}>
+      <View style={[styles.panelWrapper, { paddingBottom: insets.bottom + 62 }]}>
         <Animated.View style={[styles.panel, { height: panelHeight, backgroundColor: colors.card, borderColor: colors.border }]}>
           {/* Tabs */}
           <View style={[styles.tabRow, { borderBottomColor: colors.border }]}>
@@ -457,7 +524,7 @@ function NativeBrowser() {
               data={links}
               keyExtractor={(item) => item.url}
               style={{ flex: 1 }}
-              contentContainerStyle={{ padding: 10, gap: 8 }}
+              contentContainerStyle={{ padding: 10, gap: 8, paddingBottom: 20 }}
               showsVerticalScrollIndicator={false}
               ListEmptyComponent={<Text style={[styles.emptyHint, { color: colors.mutedForeground }]}>Chưa bắt được stream nào — hãy nhấn play video</Text>}
               renderItem={({ item }) => {
@@ -477,7 +544,7 @@ function NativeBrowser() {
 
           {/* Keys list */}
           {activeTab === "keys" && (
-            <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 10, gap: 10 }} showsVerticalScrollIndicator={false}>
+            <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 10, gap: 10, paddingBottom: 20 }} showsVerticalScrollIndicator={false}>
               {keys.length === 0 && (
                 <Text style={[styles.emptyHint, { color: colors.mutedForeground }]}>Chưa bắt được key — stream mã hoá sẽ tự động bắt key khi play</Text>
               )}
