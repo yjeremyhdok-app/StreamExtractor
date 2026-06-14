@@ -96,16 +96,25 @@ const INJECTED_JS = `
       if (method === 'NONE') continue;
       if (uri && !detectedKeyUris.has(uri)) {
         detectedKeyUris.add(uri);
-        // Use original (unpatched) fetch to avoid loop + get binary
-        var _fetch = window.__origFetch || window.fetch;
-        _fetch(uri, { credentials: 'include' })
-          .then(function(r){ return r.arrayBuffer(); })
-          .then(function(buf){
-            post({ type: 'key', method: method, keyUri: uri, keyHex: bufToHex(buf), iv: iv, label: method + ' key' });
-          })
-          .catch(function(){
-            post({ type: 'key', method: method, keyUri: uri, keyHex: '', iv: iv, label: method + ' key (URI only)' });
-          });
+        var ml = method.toLowerCase();
+        // FairPlay / Widevine dùng license protocol riêng — không fetch được bằng HTTP thường
+        if (ml.indexOf('fps') !== -1 || ml.indexOf('fairplay') !== -1 || ml.indexOf('widevine') !== -1) {
+          post({ type: 'key', method: method, keyUri: uri, keyHex: '', iv: iv, label: method + ' (DRM — không lấy được key)' });
+        } else {
+          // Fetch với timeout 5s
+          var _fetch = window.__origFetch || window.fetch;
+          var ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+          var timer = ctrl ? setTimeout(function(){ ctrl.abort(); }, 5000) : null;
+          _fetch(uri, { credentials: 'include', signal: ctrl ? ctrl.signal : undefined })
+            .then(function(r){ if(timer) clearTimeout(timer); return r.arrayBuffer(); })
+            .then(function(buf){
+              post({ type: 'key', method: method, keyUri: uri, keyHex: bufToHex(buf), iv: iv, label: method + ' key' });
+            })
+            .catch(function(){
+              if(timer) clearTimeout(timer);
+              post({ type: 'key', method: method, keyUri: uri, keyHex: '', iv: iv, label: method + ' key (URI only)' });
+            });
+        }
       }
     }
   }
@@ -612,9 +621,9 @@ function NativeBrowser() {
 
                     {!k.keyHex && (
                       <Text style={[styles.keyHint, { color: colors.mutedForeground }]}>
-                        {k.method.toLowerCase().includes("widevine") || k.method.toLowerCase().includes("fairplay")
-                          ? "⚠️ DRM cứng — không thể lấy key"
-                          : "⏳ Đang fetch key bytes..."}
+                        {k.method.toLowerCase().includes("widevine") || k.method.toLowerCase().includes("fairplay") || k.method.toLowerCase().includes("fps") || k.label.includes("DRM")
+                          ? "⚠️ DRM cứng — không thể lấy key bytes"
+                          : "⏳ Đang fetch key... (tối đa 5s)"}
                       </Text>
                     )}
                   </View>
