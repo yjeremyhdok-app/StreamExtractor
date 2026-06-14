@@ -1,7 +1,7 @@
 import React, { useRef, useState, useCallback } from "react";
 import {
   View, Text, StyleSheet, TextInput, TouchableOpacity,
-  FlatList, Platform, ActivityIndicator, Animated, ScrollView, Dimensions,
+  FlatList, Platform, ActivityIndicator, Animated, ScrollView, Dimensions, Linking,
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Feather } from "@expo/vector-icons";
@@ -869,24 +869,62 @@ function NativeBrowser() {
               ListEmptyComponent={<Text style={[styles.emptyHint, { color: colors.mutedForeground }]}>Chưa bắt được stream nào — hãy nhấn play video</Text>}
               renderItem={({ item }) => {
                 const c = streamColor(item.type);
+                // Find matching key for this stream (AES-128 only)
+                const matchedKey = keys.find(k =>
+                  k.keyHex && (k.method.toUpperCase().includes("AES") || k.method.toUpperCase().includes("SAMPLE"))
+                );
+                const ffmpegCmd = matchedKey?.keyHex
+                  ? `ffmpeg -allowed_extensions ALL -protocol_whitelist file,http,https,tcp,tls,crypto -i "${item.url}" -c copy out.mp4`
+                  : `ffmpeg -i "${item.url}" -c copy out.mp4`;
+                const openVlc = () => {
+                  Linking.openURL("vlc://" + item.url).catch(() =>
+                    Linking.openURL("https://apps.apple.com/app/vlc-media-player/id650377962")
+                  );
+                };
                 return (
-                  <TouchableOpacity
-                    style={[styles.row, { backgroundColor: colors.background, borderColor: colors.border }]}
-                    onPress={() => copyText(item.url)}
-                    activeOpacity={0.75}
-                  >
-                    <View style={[styles.chip, { backgroundColor: c + "22", borderColor: c, flexShrink: 0 }]}>
-                      <Text style={[styles.chipText, { color: c }]}>{item.type.toUpperCase()}</Text>
+                  <View style={[styles.row, { backgroundColor: colors.background, borderColor: colors.border, flexDirection: "column", alignItems: "stretch", gap: 0 }]}>
+                    {/* Top row: type chip + URL + copy */}
+                    <TouchableOpacity
+                      style={{ flexDirection: "row", alignItems: "center", gap: 8 }}
+                      onPress={() => copyText(item.url)}
+                      activeOpacity={0.75}
+                    >
+                      <View style={[styles.chip, { backgroundColor: c + "22", borderColor: c, flexShrink: 0 }]}>
+                        <Text style={[styles.chipText, { color: c }]}>{item.type.toUpperCase()}</Text>
+                      </View>
+                      <View style={{ flex: 1, minWidth: 0 }}>
+                        <Text style={[styles.monoText, { color: colors.foreground }]} numberOfLines={1} ellipsizeMode="tail">
+                          {shortUrl(item.url)}
+                        </Text>
+                      </View>
+                      <View style={[styles.copyBtn, { backgroundColor: colors.primary + "20", flexShrink: 0 }]}>
+                        <Feather name="copy" size={14} color={colors.primary} />
+                      </View>
+                    </TouchableOpacity>
+
+                    {/* Action buttons row */}
+                    <View style={{ flexDirection: "row", gap: 6, marginTop: 8 }}>
+                      {/* Open in VLC */}
+                      <TouchableOpacity
+                        onPress={openVlc}
+                        style={{ flex: 1, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 5,
+                          backgroundColor: "#ff6900" + "22", borderRadius: 6, paddingVertical: 5, borderWidth: 1, borderColor: "#ff6900" + "55" }}
+                      >
+                        <Feather name="play-circle" size={13} color="#ff6900" />
+                        <Text style={{ fontSize: 11, color: "#ff6900", fontWeight: "600" }}>VLC</Text>
+                      </TouchableOpacity>
+
+                      {/* Copy ffmpeg command */}
+                      <TouchableOpacity
+                        onPress={() => copyText(ffmpegCmd, "ffmpeg")}
+                        style={{ flex: 2, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 5,
+                          backgroundColor: colors.primary + "15", borderRadius: 6, paddingVertical: 5, borderWidth: 1, borderColor: colors.primary + "40" }}
+                      >
+                        <Feather name="terminal" size={13} color={colors.primary} />
+                        <Text style={{ fontSize: 11, color: colors.primary, fontWeight: "600" }}>Copy ffmpeg</Text>
+                      </TouchableOpacity>
                     </View>
-                    <View style={{ flex: 1, minWidth: 0 }}>
-                      <Text style={[styles.monoText, { color: colors.foreground }]} numberOfLines={1} ellipsizeMode="tail">
-                        {shortUrl(item.url)}
-                      </Text>
-                    </View>
-                    <View style={[styles.copyBtn, { backgroundColor: colors.primary + "20", flexShrink: 0 }]}>
-                      <Feather name="copy" size={14} color={colors.primary} />
-                    </View>
-                  </TouchableOpacity>
+                  </View>
                 );
               }}
             />

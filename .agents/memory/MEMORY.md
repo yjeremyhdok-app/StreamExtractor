@@ -1,0 +1,2 @@
+- [Injected JS null byte bug](injected-js-null-byte.md) — '\x00'/'\u0000' in JS template literals become real null bytes → WebKit SyntaxError → entire injected script fails silently (ping never fires)
+- [iOS WKWebView JS injection pitfalls](ios-webview-injection.md) — function declarations in try{} blocks and EventTarget.prototype.addEventListener override both break stream detection
