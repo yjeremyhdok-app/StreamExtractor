@@ -1,0 +1,583 @@
+import React, { useRef, useState, useCallback } from "react";
+import {
+  View, Text, StyleSheet, TextInput, TouchableOpacity,
+  FlatList, Platform, ActivityIndicator, Animated, ScrollView,
+} from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { Feather } from "@expo/vector-icons";
+import * as Clipboard from "expo-clipboard";
+import * as Haptics from "expo-haptics";
+import { useColors } from "@/hooks/useColors";
+
+interface DetectedLink {
+  url: string;
+  type: string;
+}
+
+interface DetectedKey {
+  method: string;   // AES-128 | SAMPLE-AES | clearkey | widevine | fairplay
+  keyUri: string;   // URI from #EXT-X-KEY or license server
+  keyHex: string;   // actual key bytes as hex (if captured)
+  iv: string;       // IV from #EXT-X-KEY if present
+  label: string;    // human-readable description
+}
+
+// ─── Injected JS ──────────────────────────────────────────────────────────────
+const INJECTED_JS = `
+(function() {
+  if (window.__streamInterceptorActive) return;
+  window.__streamInterceptorActive = true;
+
+  var detectedStreams = new Set();
+  var detectedKeyUris = new Set();
+
+  function post(msg) {
+    try { window.ReactNativeWebView.postMessage(JSON.stringify(msg)); } catch(e) {}
+  }
+
+  // ── Stream URL helpers ──
+  function isStream(url) {
+    if (!url || typeof url !== 'string' || url.length < 10 || url.indexOf('http') !== 0) return false;
+    var l = url.toLowerCase();
+    return l.indexOf('.m3u8') !== -1 || l.indexOf('.mpd') !== -1 || l.indexOf('.flv') !== -1
+      || (l.indexOf('manifest') !== -1) || (l.indexOf('playlist') !== -1 && l.indexOf('.js') === -1);
+  }
+
+  function streamType(url) {
+    var l = url.toLowerCase();
+    if (l.indexOf('.m3u8') !== -1) return 'm3u8';
+    if (l.indexOf('.mpd') !== -1) return 'dash';
+    if (l.indexOf('.flv') !== -1) return 'flv';
+    return 'stream';
+  }
+
+  function sendStream(url) {
+    if (!url) return;
+    var clean = String(url).split('#')[0].trim();
+    if (!clean || detectedStreams.has(clean) || !isStream(clean)) return;
+    detectedStreams.add(clean);
+    post({ type: 'stream', url: clean, kind: streamType(clean) });
+  }
+
+  // ── Key helpers ──
+  function bufToHex(buf) {
+    return Array.from(new Uint8Array(buf)).map(function(b){ return ('0'+b.toString(16)).slice(-2); }).join('');
+  }
+
+  function parseM3U8Keys(text, baseUrl) {
+    if (!text || text.indexOf('#EXT-X-KEY') === -1) return;
+    var lines = text.split(/\\r?\\n/);
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i];
+      if (line.indexOf('#EXT-X-KEY') !== 0) continue;
+      var methodM = line.match(/METHOD=([^,]+)/);
+      var uriM = line.match(/URI="([^"]+)"/);
+      var ivM = line.match(/IV=([^,\\s]+)/);
+      if (!methodM) continue;
+      var method = methodM[1];
+      var uri = uriM ? uriM[1] : '';
+      var iv = ivM ? ivM[1] : '';
+      if (uri && uri.indexOf('http') !== 0) {
+        try { uri = new URL(uri, baseUrl || window.location.href).href; } catch(e) {}
+      }
+      if (method === 'NONE') continue;
+      if (uri && !detectedKeyUris.has(uri)) {
+        detectedKeyUris.add(uri);
+        // Use original (unpatched) fetch to avoid loop + get binary
+        var _fetch = window.__origFetch || window.fetch;
+        _fetch(uri, { credentials: 'include' })
+          .then(function(r){ return r.arrayBuffer(); })
+          .then(function(buf){
+            post({ type: 'key', method: method, keyUri: uri, keyHex: bufToHex(buf), iv: iv, label: method + ' key' });
+          })
+          .catch(function(){
+            post({ type: 'key', method: method, keyUri: uri, keyHex: '', iv: iv, label: method + ' key (URI only)' });
+          });
+      }
+    }
+  }
+
+  // ── Scan text for streams + keys ──
+  function scanText(text, sourceUrl) {
+    if (!text || text.length < 4) return;
+    // Stream URLs in JSON/HTML
+    var rx = /https?:\\/\\/[^\\s"'<>\\\\]+\\.m3u8(?:\\?[^\\s"'<>\\\\]*)?/gi;
+    var m;
+    while ((m = rx.exec(text)) !== null) sendStream(m[0]);
+    var rx2 = /https?:\\/\\/[^\\s"'<>\\\\]+\\.mpd(?:\\?[^\\s"'<>\\\\]*)?/gi;
+    while ((m = rx2.exec(text)) !== null) sendStream(m[0]);
+    // JSON field scan
+    try { scanJsonObj(JSON.parse(text), 0); } catch(e) {}
+    // M3U8 key parsing
+    if (text.indexOf('#EXTM3U') !== -1 || text.indexOf('#EXT-X-') !== -1) {
+      parseM3U8Keys(text, sourceUrl);
+    }
+  }
+
+  function scanJsonObj(obj, depth) {
+    if (depth > 6 || !obj) return;
+    if (typeof obj === 'string') { sendStream(obj); return; }
+    if (Array.isArray(obj)) { obj.forEach(function(v){ scanJsonObj(v, depth+1); }); return; }
+    if (typeof obj === 'object') {
+      Object.keys(obj).forEach(function(k) {
+        var v = obj[k];
+        if (typeof v === 'string' && v.indexOf('http') === 0) sendStream(v);
+        else scanJsonObj(v, depth+1);
+      });
+    }
+  }
+
+  // ── 1. XHR interceptor ──
+  var OrigXHR = window.XMLHttpRequest;
+  function PatchedXHR() {
+    var xhr = new OrigXHR();
+    var _url = '';
+    var origOpen = xhr.open.bind(xhr);
+    xhr.open = function(method, url) {
+      _url = String(url);
+      sendStream(_url);
+      return origOpen.apply(xhr, arguments);
+    };
+    xhr.addEventListener('load', function() {
+      try {
+        if (xhr.responseType === '' || xhr.responseType === 'text') scanText(xhr.responseText, _url);
+      } catch(e) {}
+    });
+    return xhr;
+  }
+  PatchedXHR.prototype = OrigXHR.prototype;
+  window.XMLHttpRequest = PatchedXHR;
+
+  // ── 2. fetch interceptor ──
+  var origFetch = window.fetch;
+  window.__origFetch = origFetch;  // expose for key fetching below
+  window.fetch = function(input, init) {
+    var url = typeof input === 'string' ? input : (input && input.url) || '';
+    sendStream(url);
+    var p = origFetch.apply(this, arguments);
+    p.then(function(res) {
+      try { var clone = res.clone(); clone.text().then(function(t){ scanText(t, url); }).catch(function(){}); } catch(e) {}
+    }).catch(function(){});
+    return p;
+  };
+
+  // ── 3. video.src setter ──
+  try {
+    var desc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src');
+    if (desc && desc.set) {
+      Object.defineProperty(HTMLMediaElement.prototype, 'src', {
+        get: desc.get, configurable: true,
+        set: function(u) { sendStream(String(u)); return desc.set.call(this, u); }
+      });
+    }
+  } catch(e) {}
+
+  // ── 4. setAttribute ──
+  var origSetAttr = Element.prototype.setAttribute;
+  Element.prototype.setAttribute = function(name, value) {
+    if ((name === 'src' || name === 'data-src') && this.tagName &&
+        (this.tagName === 'VIDEO' || this.tagName === 'SOURCE')) {
+      sendStream(String(value));
+    }
+    return origSetAttr.apply(this, arguments);
+  };
+
+  // ── 5. Hls.js ──
+  function patchHls(Hls) {
+    if (!Hls || Hls.__patched) return; Hls.__patched = true;
+    var orig = Hls.prototype.loadSource;
+    if (orig) Hls.prototype.loadSource = function(u) { sendStream(String(u)); return orig.apply(this, arguments); };
+  }
+  var hc = setInterval(function(){ if(window.Hls){ patchHls(window.Hls); clearInterval(hc); } }, 200);
+  setTimeout(function(){ clearInterval(hc); }, 30000);
+
+  // ── 6. Shaka Player ──
+  function patchShaka() {
+    if (!window.shaka || !window.shaka.Player || window.shaka.Player.__patched) return;
+    window.shaka.Player.__patched = true;
+    var orig = window.shaka.Player.prototype.load;
+    if (orig) window.shaka.Player.prototype.load = function(u) { sendStream(String(u)); return orig.apply(this, arguments); };
+  }
+  var sc = setInterval(function(){ if(window.shaka){ patchShaka(); clearInterval(sc); } }, 200);
+  setTimeout(function(){ clearInterval(sc); }, 30000);
+
+  // ── 7. EME — intercept license requests (Widevine/FairPlay) ──
+  try {
+    if (navigator.requestMediaKeySystemAccess) {
+      var origRMKSA = navigator.requestMediaKeySystemAccess.bind(navigator);
+      navigator.requestMediaKeySystemAccess = function(keySystem, configs) {
+        post({ type: 'key', method: keySystem, keyUri: '', keyHex: '', iv: '', label: 'DRM: ' + keySystem });
+        return origRMKSA(keySystem, configs);
+      };
+    }
+  } catch(e) {}
+
+  // ── 8. DOM scan ──
+  function scanDOM() {
+    document.querySelectorAll('video,source').forEach(function(el) {
+      var src = el.src || el.getAttribute('src') || el.getAttribute('data-src') || '';
+      if (src) sendStream(src);
+    });
+    document.querySelectorAll('script:not([src])').forEach(function(s) { scanText(s.textContent||'', window.location.href); });
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', scanDOM);
+  else scanDOM();
+  new MutationObserver(function(){ scanDOM(); })
+    .observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['src','data-src'] });
+
+  true;
+})();
+`;
+
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+function streamColor(type: string) {
+  if (type === "m3u8") return "#00d4ff";
+  if (type === "dash") return "#f59e0b";
+  if (type === "mp4") return "#10b981";
+  return "#6b7280";
+}
+function keyColor(method: string) {
+  const l = method.toLowerCase();
+  if (l.includes("aes")) return "#a855f7";
+  if (l.includes("widevine")) return "#ef4444";
+  if (l.includes("fairplay")) return "#ef4444";
+  if (l.includes("clearkey")) return "#f59e0b";
+  return "#6b7280";
+}
+
+// ─── Web fallback ─────────────────────────────────────────────────────────────
+function WebFallback() {
+  const colors = useColors();
+  const insets = useSafeAreaInsets();
+  return (
+    <View style={[styles.container, styles.fallbackCenter, { backgroundColor: colors.background, paddingTop: insets.top }]}>
+      <Feather name="smartphone" size={52} color={colors.primary} style={{ marginBottom: 20 }} />
+      <Text style={[styles.fallbackTitle, { color: colors.foreground }]}>Mở trên Expo Go</Text>
+      <Text style={[styles.fallbackSub, { color: colors.mutedForeground }]}>
+        Trình duyệt tích hợp chỉ hoạt động trên thiết bị thật (iOS / Android).{"\n\n"}
+        Quét QR code bằng <Text style={{ color: colors.primary }}>Expo Go</Text> để dùng tính năng này.
+      </Text>
+    </View>
+  );
+}
+
+// ─── Native browser ───────────────────────────────────────────────────────────
+function NativeBrowser() {
+  const colors = useColors();
+  const insets = useSafeAreaInsets();
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const { WebView } = require("react-native-webview") as typeof import("react-native-webview");
+
+  const webViewRef = useRef<InstanceType<typeof WebView>>(null);
+  const [url, setUrl] = useState("https://google.com");
+  const [inputUrl, setInputUrl] = useState("https://google.com");
+  const [canGoBack, setCanGoBack] = useState(false);
+  const [canGoForward, setCanGoForward] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [links, setLinks] = useState<DetectedLink[]>([]);
+  const [keys, setKeys] = useState<DetectedKey[]>([]);
+  const [panelOpen, setPanelOpen] = useState(false);
+  const [activeTab, setActiveTab] = useState<"streams" | "keys">("streams");
+  const panelAnim = useRef(new Animated.Value(0)).current;
+
+  const totalFound = links.length + keys.length;
+
+  const navigate = useCallback((target: string) => {
+    let nav = target.trim();
+    if (!nav) return;
+    if (!nav.startsWith("http://") && !nav.startsWith("https://")) {
+      nav = nav.includes(".") && !nav.includes(" ")
+        ? "https://" + nav
+        : "https://www.google.com/search?q=" + encodeURIComponent(nav);
+    }
+    setUrl(nav); setInputUrl(nav);
+    setLinks([]); setKeys([]);
+    setPanelOpen(false);
+    Animated.spring(panelAnim, { toValue: 0, useNativeDriver: false }).start();
+  }, [panelAnim]);
+
+  const handleMessage = useCallback((event: { nativeEvent: { data: string } }) => {
+    try {
+      const data = JSON.parse(event.nativeEvent.data) as {
+        type: string; url?: string; kind?: string;
+        method?: string; keyUri?: string; keyHex?: string; iv?: string; label?: string;
+      };
+
+      if (data.type === "stream" && data.url) {
+        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+        setLinks((prev) => {
+          if (prev.find((l) => l.url === data.url)) return prev;
+          const next = [{ url: data.url!, type: data.kind || "stream" }, ...prev];
+          if (next.length === 1) {
+            setPanelOpen(true);
+            setActiveTab("streams");
+            Animated.spring(panelAnim, { toValue: 1, useNativeDriver: false, tension: 80, friction: 12 }).start();
+          }
+          return next;
+        });
+      }
+
+      if (data.type === "key") {
+        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+        setKeys((prev) => {
+          const existing = prev.find((k) => k.keyUri === data.keyUri && k.method === data.method);
+          if (existing) {
+            // Update keyHex if we now have it
+            if (data.keyHex && !existing.keyHex) {
+              return prev.map((k) => k === existing ? { ...k, keyHex: data.keyHex! } : k);
+            }
+            return prev;
+          }
+          const entry: DetectedKey = {
+            method: data.method || "unknown",
+            keyUri: data.keyUri || "",
+            keyHex: data.keyHex || "",
+            iv: data.iv || "",
+            label: data.label || data.method || "key",
+          };
+          const next = [entry, ...prev];
+          if (!panelOpen) {
+            setPanelOpen(true);
+            setActiveTab("keys");
+            Animated.spring(panelAnim, { toValue: 1, useNativeDriver: false, tension: 80, friction: 12 }).start();
+          }
+          return next;
+        });
+      }
+    } catch { /* ignore */ }
+  }, [panelAnim, panelOpen]);
+
+  const togglePanel = () => {
+    const to = panelOpen ? 0 : 1;
+    setPanelOpen(!panelOpen);
+    Animated.spring(panelAnim, { toValue: to, useNativeDriver: false, tension: 80, friction: 12 }).start();
+  };
+
+  const panelHeight = panelAnim.interpolate({ inputRange: [0, 1], outputRange: [0, 300] });
+
+  const copyText = async (text: string, label?: string) => {
+    if (!text) return;
+    await Clipboard.setStringAsync(text);
+    Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+  };
+
+  return (
+    <View style={[styles.container, { backgroundColor: colors.background }]}>
+      {/* Toolbar */}
+      <View style={[styles.toolbar, { paddingTop: insets.top + 6, backgroundColor: colors.background, borderBottomColor: colors.border }]}>
+        <View style={styles.navRow}>
+          <TouchableOpacity style={[styles.navBtn, { opacity: canGoBack ? 1 : 0.3 }]} onPress={() => webViewRef.current?.goBack()} disabled={!canGoBack}>
+            <Feather name="chevron-left" size={22} color={colors.foreground} />
+          </TouchableOpacity>
+          <TouchableOpacity style={[styles.navBtn, { opacity: canGoForward ? 1 : 0.3 }]} onPress={() => webViewRef.current?.goForward()} disabled={!canGoForward}>
+            <Feather name="chevron-right" size={22} color={colors.foreground} />
+          </TouchableOpacity>
+
+          <View style={[styles.urlBar, { backgroundColor: colors.card, borderColor: colors.border }]}>
+            <Feather name="globe" size={13} color={colors.mutedForeground} style={{ marginRight: 5 }} />
+            <TextInput
+              style={[styles.urlInput, { color: colors.foreground }]}
+              value={inputUrl}
+              onChangeText={setInputUrl}
+              onFocus={() => setInputUrl(url)}
+              onSubmitEditing={() => navigate(inputUrl)}
+              placeholder="Nhập URL hoặc tìm kiếm..."
+              placeholderTextColor={colors.mutedForeground}
+              autoCapitalize="none"
+              autoCorrect={false}
+              keyboardType="url"
+              returnKeyType="go"
+              selectTextOnFocus
+            />
+            {loading
+              ? <ActivityIndicator size="small" color={colors.primary} />
+              : <TouchableOpacity onPress={() => webViewRef.current?.reload()}>
+                  <Feather name="refresh-cw" size={15} color={colors.mutedForeground} />
+                </TouchableOpacity>
+            }
+          </View>
+
+          <TouchableOpacity style={styles.navBtn} onPress={togglePanel}>
+            {totalFound > 0
+              ? <View style={[styles.badge, { backgroundColor: colors.primary }]}>
+                  <Text style={styles.badgeText}>{totalFound}</Text>
+                </View>
+              : <Feather name="radio" size={20} color={colors.mutedForeground} />
+            }
+          </TouchableOpacity>
+        </View>
+      </View>
+
+      {/* WebView */}
+      <WebView
+        ref={webViewRef}
+        source={{ uri: url }}
+        style={{ flex: 1 }}
+        injectedJavaScript={INJECTED_JS}
+        injectedJavaScriptBeforeContentLoaded={INJECTED_JS}
+        onMessage={handleMessage}
+        onNavigationStateChange={(state) => {
+          setCanGoBack(state.canGoBack);
+          setCanGoForward(state.canGoForward);
+          if (state.url && state.url !== "about:blank") { setInputUrl(state.url); setUrl(state.url); }
+        }}
+        onLoadStart={() => setLoading(true)}
+        onLoadEnd={() => setLoading(false)}
+        onError={() => setLoading(false)}
+        allowsInlineMediaPlayback
+        mediaPlaybackRequiresUserAction={false}
+        javaScriptEnabled
+        domStorageEnabled
+        sharedCookiesEnabled
+        allowsBackForwardNavigationGestures={Platform.OS === "ios"}
+        userAgent="Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+      />
+
+      {/* Panel */}
+      <View style={[styles.panelWrapper, { paddingBottom: insets.bottom + 58 }]}>
+        <Animated.View style={[styles.panel, { height: panelHeight, backgroundColor: colors.card, borderColor: colors.border }]}>
+          {/* Tabs */}
+          <View style={[styles.tabRow, { borderBottomColor: colors.border }]}>
+            {(["streams", "keys"] as const).map((tab) => {
+              const count = tab === "streams" ? links.length : keys.length;
+              const active = activeTab === tab;
+              return (
+                <TouchableOpacity key={tab} style={[styles.tabBtn, active && { borderBottomColor: colors.primary, borderBottomWidth: 2 }]} onPress={() => setActiveTab(tab)}>
+                  <Text style={[styles.tabText, { color: active ? colors.primary : colors.mutedForeground }]}>
+                    {tab === "streams" ? "Streams" : "Keys"} {count > 0 ? `(${count})` : ""}
+                  </Text>
+                </TouchableOpacity>
+              );
+            })}
+          </View>
+
+          {/* Streams list */}
+          {activeTab === "streams" && (
+            <FlatList
+              data={links}
+              keyExtractor={(item) => item.url}
+              style={{ flex: 1 }}
+              contentContainerStyle={{ padding: 10, gap: 8 }}
+              showsVerticalScrollIndicator={false}
+              ListEmptyComponent={<Text style={[styles.emptyHint, { color: colors.mutedForeground }]}>Chưa bắt được stream nào — hãy nhấn play video</Text>}
+              renderItem={({ item }) => {
+                const c = streamColor(item.type);
+                return (
+                  <TouchableOpacity style={[styles.row, { backgroundColor: colors.background, borderColor: colors.border }]} onPress={() => copyText(item.url)} activeOpacity={0.75}>
+                    <View style={[styles.chip, { backgroundColor: c + "22", borderColor: c }]}>
+                      <Text style={[styles.chipText, { color: c }]}>{item.type.toUpperCase()}</Text>
+                    </View>
+                    <Text style={[styles.monoText, { color: colors.foreground }]} numberOfLines={1} ellipsizeMode="middle">{item.url}</Text>
+                    <Feather name="copy" size={15} color={colors.primary} />
+                  </TouchableOpacity>
+                );
+              }}
+            />
+          )}
+
+          {/* Keys list */}
+          {activeTab === "keys" && (
+            <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 10, gap: 10 }} showsVerticalScrollIndicator={false}>
+              {keys.length === 0 && (
+                <Text style={[styles.emptyHint, { color: colors.mutedForeground }]}>Chưa bắt được key — stream mã hoá sẽ tự động bắt key khi play</Text>
+              )}
+              {keys.map((k, i) => {
+                const c = keyColor(k.method);
+                return (
+                  <View key={i} style={[styles.keyCard, { backgroundColor: colors.background, borderColor: c + "60" }]}>
+                    <View style={styles.keyHeader}>
+                      <View style={[styles.chip, { backgroundColor: c + "22", borderColor: c }]}>
+                        <Text style={[styles.chipText, { color: c }]}>{k.method}</Text>
+                      </View>
+                      <Text style={[styles.keyLabel, { color: colors.mutedForeground }]}>{k.label}</Text>
+                    </View>
+
+                    {!!k.keyHex && (
+                      <TouchableOpacity style={[styles.keyValueRow, { borderColor: colors.border }]} onPress={() => copyText(k.keyHex)}>
+                        <Text style={[styles.keyValueLabel, { color: colors.mutedForeground }]}>KEY</Text>
+                        <Text style={[styles.monoText, { color: "#a855f7", flex: 1 }]} numberOfLines={1} ellipsizeMode="middle">{k.keyHex}</Text>
+                        <Feather name="copy" size={13} color={colors.primary} />
+                      </TouchableOpacity>
+                    )}
+
+                    {!!k.iv && (
+                      <TouchableOpacity style={[styles.keyValueRow, { borderColor: colors.border }]} onPress={() => copyText(k.iv)}>
+                        <Text style={[styles.keyValueLabel, { color: colors.mutedForeground }]}>IV</Text>
+                        <Text style={[styles.monoText, { color: "#f59e0b", flex: 1 }]} numberOfLines={1} ellipsizeMode="middle">{k.iv}</Text>
+                        <Feather name="copy" size={13} color={colors.primary} />
+                      </TouchableOpacity>
+                    )}
+
+                    {!!k.keyUri && (
+                      <TouchableOpacity style={[styles.keyValueRow, { borderColor: colors.border }]} onPress={() => copyText(k.keyUri)}>
+                        <Text style={[styles.keyValueLabel, { color: colors.mutedForeground }]}>URI</Text>
+                        <Text style={[styles.monoText, { color: colors.foreground, flex: 1 }]} numberOfLines={1} ellipsizeMode="middle">{k.keyUri}</Text>
+                        <Feather name="copy" size={13} color={colors.primary} />
+                      </TouchableOpacity>
+                    )}
+
+                    {!k.keyHex && (
+                      <Text style={[styles.keyHint, { color: colors.mutedForeground }]}>
+                        {k.method.toLowerCase().includes("widevine") || k.method.toLowerCase().includes("fairplay")
+                          ? "⚠️ DRM cứng — không thể lấy key"
+                          : "⏳ Đang fetch key bytes..."}
+                      </Text>
+                    )}
+                  </View>
+                );
+              })}
+            </ScrollView>
+          )}
+        </Animated.View>
+      </View>
+    </View>
+  );
+}
+
+// ─── Root ─────────────────────────────────────────────────────────────────────
+export default function BrowserScreen() {
+  if (Platform.OS === "web") return <WebFallback />;
+  return <NativeBrowser />;
+}
+
+const styles = StyleSheet.create({
+  container: { flex: 1 },
+  fallbackCenter: { alignItems: "center", justifyContent: "center", padding: 32 },
+  fallbackTitle: { fontFamily: "Inter_700Bold", fontSize: 22, marginBottom: 12, textAlign: "center" },
+  fallbackSub: { fontFamily: "Inter_400Regular", fontSize: 15, textAlign: "center", lineHeight: 24 },
+
+  toolbar: { borderBottomWidth: StyleSheet.hairlineWidth, paddingBottom: 8, paddingHorizontal: 8 },
+  navRow: { flexDirection: "row", alignItems: "center", gap: 2 },
+  navBtn: { padding: 8 },
+  urlBar: { flex: 1, flexDirection: "row", alignItems: "center", borderWidth: 1, borderRadius: 10, paddingHorizontal: 10, height: 38, gap: 4 },
+  urlInput: { flex: 1, fontSize: 13, fontFamily: Platform.OS === "ios" ? "Menlo" : "monospace", padding: 0 },
+  badge: { minWidth: 20, height: 20, borderRadius: 10, alignItems: "center", justifyContent: "center", paddingHorizontal: 5 },
+  badgeText: { color: "#fff", fontFamily: "Inter_700Bold", fontSize: 11 },
+
+  panelWrapper: { position: "absolute", bottom: 0, left: 0, right: 0 },
+  panelPill: {
+    flexDirection: "row", alignItems: "center", gap: 8,
+    marginHorizontal: 16, marginBottom: 8,
+    paddingHorizontal: 16, paddingVertical: 10, borderRadius: 24,
+    shadowColor: "#000", shadowOffset: { width: 0, height: 2 }, shadowOpacity: 0.25, shadowRadius: 6, elevation: 4,
+  },
+  panelPillText: { flex: 1, color: "#fff", fontFamily: "Inter_600SemiBold", fontSize: 14 },
+  panel: { borderTopWidth: StyleSheet.hairlineWidth, overflow: "hidden" },
+
+  tabRow: { flexDirection: "row", borderBottomWidth: StyleSheet.hairlineWidth },
+  tabBtn: { flex: 1, paddingVertical: 10, alignItems: "center" },
+  tabText: { fontFamily: "Inter_600SemiBold", fontSize: 13 },
+
+  row: { flexDirection: "row", alignItems: "center", gap: 8, borderWidth: 1, borderRadius: 10, padding: 10 },
+  chip: { paddingHorizontal: 7, paddingVertical: 3, borderRadius: 5, borderWidth: 1 },
+  chipText: { fontFamily: "Inter_700Bold", fontSize: 10 },
+  monoText: { fontFamily: Platform.OS === "ios" ? "Menlo" : "monospace", fontSize: 12 },
+  emptyHint: { fontFamily: "Inter_400Regular", fontSize: 13, textAlign: "center", marginTop: 20, paddingHorizontal: 16 },
+
+  keyCard: { borderWidth: 1, borderRadius: 12, padding: 12, gap: 8 },
+  keyHeader: { flexDirection: "row", alignItems: "center", gap: 8 },
+  keyLabel: { fontFamily: "Inter_400Regular", fontSize: 12 },
+  keyValueRow: { flexDirection: "row", alignItems: "center", gap: 8, borderTopWidth: StyleSheet.hairlineWidth, paddingTop: 8 },
+  keyValueLabel: { fontFamily: "Inter_700Bold", fontSize: 10, width: 30 },
+  keyHint: { fontFamily: "Inter_400Regular", fontSize: 12, marginTop: 4 },
+});
