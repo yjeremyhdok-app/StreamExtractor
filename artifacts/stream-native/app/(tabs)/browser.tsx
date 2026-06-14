@@ -403,22 +403,36 @@ const INJECTED_JS = `
       return '';
     }
 
-    // Intercept addEventListener to catch webkitneedkey on video elements
-    var origAEL = EventTarget.prototype.addEventListener;
-    EventTarget.prototype.addEventListener = function(type, listener, opts) {
-      if (type === 'webkitneedkey') {
-        var self = this;
-        var wrappedListener = function(e) {
-          try {
-            var cid = decodeFPSContentId(e.initData);
-            post({ type: 'fps_needkey', contentId: cid, initDataLen: e.initData ? e.initData.byteLength : 0 });
-          } catch(ex) {}
-          return listener.apply(self, arguments);
-        };
-        return origAEL.call(this, type, wrappedListener, opts);
-      }
-      return origAEL.call(this, type, listener, opts);
-    };
+    // Attach webkitneedkey listener directly on <video> elements via MutationObserver
+    // (safer than overriding EventTarget.prototype.addEventListener which breaks XHR events)
+    var _watchedVideos = new WeakSet();
+    function watchVideo(v) {
+      if (_watchedVideos.has(v)) return;
+      _watchedVideos.add(v);
+      v.addEventListener('webkitneedkey', function(e) {
+        try {
+          var cid = decodeFPSContentId(e.initData);
+          post({ type: 'fps_needkey', contentId: cid });
+        } catch(ex) {}
+      });
+    }
+    // Watch existing videos
+    var existing = document.querySelectorAll('video');
+    for (var vi = 0; vi < existing.length; vi++) watchVideo(existing[vi]);
+    // Watch future videos via MutationObserver
+    try {
+      new MutationObserver(function(mutations) {
+        mutations.forEach(function(m) {
+          m.addedNodes.forEach(function(node) {
+            if (node.tagName === 'VIDEO') watchVideo(node);
+            if (node.querySelectorAll) {
+              var vids = node.querySelectorAll('video');
+              for (var i = 0; i < vids.length; i++) watchVideo(vids[i]);
+            }
+          });
+        });
+      }).observe(document.documentElement, { childList: true, subtree: true });
+    } catch(e) {}
 
     // Intercept webkitSetMediaKeys to capture the key system in use
     if (typeof HTMLMediaElement !== 'undefined' && HTMLMediaElement.prototype.webkitSetMediaKeys) {
