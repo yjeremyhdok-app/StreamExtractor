@@ -15,13 +15,15 @@ interface DetectedLink {
 }
 
 interface DetectedKey {
-  method: string;   // AES-128 | SAMPLE-AES | clearkey | widevine | fairplay
-  keyUri: string;   // URI from #EXT-X-KEY or license server
-  keyHex: string;   // actual key bytes as hex (if captured)
-  kidHex: string;   // Key ID hex (from PSSH or ClearKey)
-  iv: string;       // IV from #EXT-X-KEY if present
-  label: string;    // human-readable description
-  kids: string[];   // KIDs from PSSH (may be multiple)
+  method: string;      // AES-128 | SAMPLE-AES | clearkey | widevine | fairplay
+  keyUri: string;      // URI from #EXT-X-KEY or license server
+  keyHex: string;      // actual key bytes as hex (if captured)
+  kidHex: string;      // Key ID hex (from PSSH or ClearKey)
+  iv: string;          // IV from #EXT-X-KEY if present
+  label: string;       // human-readable description
+  kids: string[];      // KIDs from PSSH (may be multiple)
+  contentId: string;   // FairPlay skd:// content ID
+  licenseUrl: string;  // License server URL (captured from XHR)
 }
 
 // ─── Injected JS ──────────────────────────────────────────────────────────────
@@ -283,13 +285,26 @@ const INJECTED_JS = `
               mk.createSession = function(sessionType) {
                 var session = origCMKSession(sessionType);
 
-                // Intercept generateRequest → extract KIDs from PSSH
+                // Intercept generateRequest → extract KIDs from PSSH or skd:// URL
                 var origGR = session.generateRequest.bind(session);
                 session.generateRequest = function(initDataType, initData) {
                   try {
-                    var kids = extractKidsFromPSSH(initData);
-                    var psshHex = bufToHexFull(initData instanceof ArrayBuffer ? initData : initData.buffer || initData);
-                    post({ type: 'drm', keySystem: keySystem, initDataType: initDataType, kids: kids, psshHex: psshHex.slice(0,128) });
+                    var ab = initData instanceof ArrayBuffer ? initData : (initData.buffer ? initData.buffer : initData);
+                    var kids = extractKidsFromPSSH(ab);
+                    var contentId = '';
+                    // For FairPlay: initDataType='skd', initData = raw skd:// URL bytes
+                    if (initDataType === 'skd' || (kids.length === 0 && initData.byteLength < 512)) {
+                      try {
+                        var str = new TextDecoder('utf-8', { fatal: false }).decode(ab);
+                        if (str.indexOf('skd://') !== -1) {
+                          contentId = str.substring(str.indexOf('skd://'));
+                          var nullIdx = contentId.indexOf('\u0000');
+                          if (nullIdx !== -1) contentId = contentId.slice(0, nullIdx);
+                          contentId = contentId.trim();
+                        }
+                      } catch(e2) {}
+                    }
+                    post({ type: 'drm', keySystem: keySystem, initDataType: initDataType, kids: kids, contentId: contentId });
                   } catch(e) {}
                   return origGR(initDataType, initData);
                 };
@@ -321,6 +336,94 @@ const INJECTED_JS = `
         return p;
       };
     }
+  } catch(e) {}
+
+  // ── 7b. WebKit FairPlay Legacy API (iOS Safari / WKWebView) ──
+  try {
+    // Helper to decode FairPlay initData → content ID
+    function decodeFPSContentId(data) {
+      try {
+        // initData may be Uint8Array or ArrayBuffer
+        var u8 = data instanceof Uint8Array ? data : new Uint8Array(data.buffer || data);
+        // Try UTF-8 decode
+        var str = '';
+        try { str = new TextDecoder('utf-8', { fatal: false }).decode(u8); } catch(e) {}
+        // Find skd:// URL
+        var idx = str.indexOf('skd://');
+        if (idx !== -1) {
+          var end = str.indexOf('\u0000', idx);
+          return str.slice(idx, end !== -1 ? end : undefined).trim();
+        }
+        // Try Latin-1 decode
+        var lat = '';
+        for (var i = 0; i < Math.min(u8.length, 512); i++) lat += String.fromCharCode(u8[i]);
+        var idx2 = lat.indexOf('skd://');
+        if (idx2 !== -1) return lat.slice(idx2, lat.indexOf('\u0000', idx2) !== -1 ? lat.indexOf('\u0000', idx2) : undefined).trim();
+      } catch(e) {}
+      return '';
+    }
+
+    // Intercept addEventListener to catch webkitneedkey on video elements
+    var origAEL = EventTarget.prototype.addEventListener;
+    EventTarget.prototype.addEventListener = function(type, listener, opts) {
+      if (type === 'webkitneedkey') {
+        var self = this;
+        var wrappedListener = function(e) {
+          try {
+            var cid = decodeFPSContentId(e.initData);
+            post({ type: 'fps_needkey', contentId: cid, initDataLen: e.initData ? e.initData.byteLength : 0 });
+          } catch(ex) {}
+          return listener.apply(self, arguments);
+        };
+        return origAEL.call(this, type, wrappedListener, opts);
+      }
+      return origAEL.call(this, type, listener, opts);
+    };
+
+    // Intercept webkitSetMediaKeys to capture the key system in use
+    if (typeof HTMLMediaElement !== 'undefined' && HTMLMediaElement.prototype.webkitSetMediaKeys) {
+      var origWSMK = HTMLMediaElement.prototype.webkitSetMediaKeys;
+      HTMLMediaElement.prototype.webkitSetMediaKeys = function(keys) {
+        try {
+          if (keys && keys.keySystem) {
+            post({ type: 'key', method: keys.keySystem, keyUri: '', keyHex: '', iv: '', label: 'WebKit DRM: ' + keys.keySystem });
+          }
+        } catch(ex) {}
+        return origWSMK.apply(this, arguments);
+      };
+    }
+
+    // Intercept XHR to capture FairPlay license server requests/responses
+    var OrigXHR = window.XMLHttpRequest;
+    window.XMLHttpRequest = function() {
+      var xhr = new OrigXHR();
+      var _method = '', _url = '';
+      var origOpen = xhr.open.bind(xhr);
+      xhr.open = function(method, url) {
+        _method = method; _url = String(url);
+        return origOpen.apply(this, arguments);
+      };
+      var origSend = xhr.send.bind(xhr);
+      xhr.send = function(body) {
+        // Watch for FairPlay license server responses
+        xhr.addEventListener('load', function() {
+          try {
+            if (_url && (_url.indexOf('license') !== -1 || _url.indexOf('fps') !== -1 || _url.indexOf('fairplay') !== -1 || _url.indexOf('drm') !== -1 || _url.indexOf('keydelivery') !== -1)) {
+              var ckc = '';
+              if (xhr.response instanceof ArrayBuffer) {
+                ckc = Array.from(new Uint8Array(xhr.response)).slice(0,8).map(function(b){ return ('0'+b.toString(16)).slice(-2); }).join('') + '...';
+              }
+              post({ type: 'fps_license', url: _url, status: xhr.status, ckcPreview: ckc });
+            }
+          } catch(ex) {}
+        });
+        return origSend.apply(this, arguments);
+      };
+      return xhr;
+    };
+    // Copy static XHR props
+    Object.setPrototypeOf(window.XMLHttpRequest, OrigXHR);
+    window.XMLHttpRequest.prototype = OrigXHR.prototype;
   } catch(e) {}
 
   // ── 8. MSE — Media Source Extensions (bắt link ẩn qua SourceBuffer) ──
@@ -517,6 +620,8 @@ function NativeBrowser() {
             iv: data.iv || "",
             label: data.label || data.method || "key",
             kids: [],
+            contentId: "",
+            licenseUrl: "",
           };
           const next = [entry, ...prev];
           if (!panelOpen) {
@@ -528,21 +633,25 @@ function NativeBrowser() {
         });
       }
 
-      // EME DRM analysis — KIDs from PSSH
+      // EME DRM analysis — KIDs from PSSH + FairPlay contentId
       if (data.type === "drm") {
         Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
         setKeys((prev) => {
           const ks = (data as any).keySystem as string || "unknown";
           const kidsArr: string[] = (data as any).kids || [];
+          const cid: string = (data as any).contentId || "";
           const existing = prev.find((k) => k.method === ks && k.label.startsWith("DRM:"));
           if (existing) {
-            // Merge new KIDs in
             const merged = [...new Set([...existing.kids, ...kidsArr])];
-            return prev.map((k) => k === existing ? { ...k, kids: merged } : k);
+            return prev.map((k) => k === existing ? {
+              ...k, kids: merged,
+              contentId: cid || k.contentId,
+            } : k);
           }
           const entry: DetectedKey = {
             method: ks, keyUri: "", keyHex: "", kidHex: "",
             iv: "", label: "DRM: " + ks, kids: kidsArr,
+            contentId: cid, licenseUrl: "",
           };
           const next = [entry, ...prev];
           if (!panelOpen) {
@@ -559,7 +668,6 @@ function NativeBrowser() {
         setKeys((prev) => {
           const kh = (data as any).keyHex as string || "";
           const kid = (data as any).kidHex as string || "";
-          // Try to match an existing ClearKey / drm entry by KID
           const existing = prev.find((k) =>
             (k.method.toLowerCase().includes("clearkey") || k.label.startsWith("DRM:")) && kid && k.kids.includes(kid)
           );
@@ -569,9 +677,50 @@ function NativeBrowser() {
           const entry: DetectedKey = {
             method: "ClearKey", keyUri: "", keyHex: kh, kidHex: kid,
             iv: "", label: "ClearKey (key extracted ✓)", kids: kid ? [kid] : [],
+            contentId: "", licenseUrl: "",
           };
           return [entry, ...prev];
         });
+      }
+
+      // WebKit FairPlay webkitneedkey — Content ID from initData
+      if (data.type === "fps_needkey") {
+        const cid: string = (data as any).contentId || "";
+        if (cid) {
+          Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+          setKeys((prev) => {
+            const existing = prev.find((k) =>
+              k.method.toLowerCase().includes("fps") || k.method.toLowerCase().includes("fairplay") ||
+              k.label.startsWith("DRM: com.apple")
+            );
+            if (existing) {
+              return prev.map((k) => k === existing ? { ...k, contentId: cid } : k);
+            }
+            const entry: DetectedKey = {
+              method: "com.apple.fps", keyUri: "", keyHex: "", kidHex: "",
+              iv: "", label: "FairPlay (Content ID bắt được)", kids: [],
+              contentId: cid, licenseUrl: "",
+            };
+            return [entry, ...prev];
+          });
+        }
+      }
+
+      // XHR license server intercept — license URL
+      if (data.type === "fps_license") {
+        const lurl: string = (data as any).url || "";
+        if (lurl) {
+          setKeys((prev) => {
+            const existing = prev.find((k) =>
+              k.method.toLowerCase().includes("fps") || k.method.toLowerCase().includes("fairplay") ||
+              k.label.startsWith("DRM: com.apple")
+            );
+            if (existing) {
+              return prev.map((k) => k === existing ? { ...k, licenseUrl: lurl } : k);
+            }
+            return prev;
+          });
+        }
       }
     } catch { /* ignore */ }
   }, [panelAnim, panelOpen]);
@@ -791,6 +940,24 @@ function NativeBrowser() {
                       </TouchableOpacity>
                     )}
 
+                    {/* FairPlay Content ID (skd://) */}
+                    {!!k.contentId && (
+                      <TouchableOpacity style={[styles.keyValueRow, { borderColor: colors.border }]} onPress={() => copyText(k.contentId)}>
+                        <Text style={[styles.keyValueLabel, { color: "#f97316" }]}>CID</Text>
+                        <Text style={[styles.monoText, { color: "#f97316", flex: 1 }]} numberOfLines={1} ellipsizeMode="middle">{k.contentId}</Text>
+                        <Feather name="copy" size={13} color="#f97316" />
+                      </TouchableOpacity>
+                    )}
+
+                    {/* License server URL */}
+                    {!!k.licenseUrl && (
+                      <TouchableOpacity style={[styles.keyValueRow, { borderColor: colors.border }]} onPress={() => copyText(k.licenseUrl)}>
+                        <Text style={[styles.keyValueLabel, { color: "#e879f9" }]}>LIC</Text>
+                        <Text style={[styles.monoText, { color: "#e879f9", flex: 1 }]} numberOfLines={1} ellipsizeMode="middle">{k.licenseUrl}</Text>
+                        <Feather name="copy" size={13} color="#e879f9" />
+                      </TouchableOpacity>
+                    )}
+
                     {/* ffmpeg decrypt command for AES-128 */}
                     {!!ffmpegCmd && (
                       <TouchableOpacity
@@ -818,12 +985,17 @@ function NativeBrowser() {
                     {/* Status hint */}
                     {!k.keyHex && (
                       <Text style={[styles.keyHint, { color: colors.mutedForeground }]}>
-                        {isDrm && k.kids.length === 0
-                          ? "⚠️ DRM cứng — chưa lấy được KID/key. Hãy nhấn play để kích hoạt EME."
+                        {isDrm && k.contentId
+                          ? `🔑 Content ID bắt được — cần license server để giải mã`
                           : isDrm && k.kids.length > 0
-                          ? `🔑 Đã bắt ${k.kids.length} KID — cần license server key để giải mã`
+                          ? `🔑 Đã bắt ${k.kids.length} KID — cần license server key`
+                          : isDrm
+                          ? "⚠️ DRM cứng — nhấn play video để kích hoạt EME và bắt KID/CID"
                           : "⏳ Đang fetch key... (tối đa 5s)"}
                       </Text>
+                    )}
+                    {isDrm && !!k.licenseUrl && !k.keyHex && (
+                      <Text style={[styles.keyHint, { color: "#e879f9" }]}>🌐 License server đã bắt được — copy LIC để phân tích</Text>
                     )}
                     {isClearKey && !!k.keyHex && (
                       <Text style={[styles.keyHint, { color: "#22c55e" }]}>✅ Key lấy được — có thể giải mã video</Text>
