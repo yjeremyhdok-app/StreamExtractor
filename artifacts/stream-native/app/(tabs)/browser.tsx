@@ -175,10 +175,15 @@ const INJECTED_JS = `
       try {
         if (xhr.responseType === '' || xhr.responseType === 'text') scanText(xhr.responseText, _url);
       } catch(e) {}
-      // License server detection (FairPlay/Widevine)
+      // License server detection (FairPlay/Widevine) — exclude analytics/tracking domains
       try {
         var ul = _url.toLowerCase();
-        if (_url && (ul.indexOf('license') !== -1 || ul.indexOf('fps') !== -1 || ul.indexOf('fairplay') !== -1 || ul.indexOf('drm') !== -1 || ul.indexOf('keydelivery') !== -1 || ul.indexOf('widevine') !== -1)) {
+        var isAnalytics = ul.indexOf('google-analytics') !== -1 || ul.indexOf('doubleclick') !== -1
+          || ul.indexOf('analytics') !== -1 || ul.indexOf('tracking') !== -1 || ul.indexOf('gtag') !== -1;
+        if (!isAnalytics && _url && (ul.indexOf('license') !== -1 || ul.indexOf('fairplay') !== -1
+          || ul.indexOf('/drm/') !== -1 || ul.indexOf('keydelivery') !== -1
+          || ul.indexOf('widevine') !== -1 || ul.indexOf('keyserver') !== -1
+          || ul.indexOf('/key/') !== -1 || ul.indexOf('ckc') !== -1)) {
           post({ type: 'fps_license', url: _url, status: xhr.status });
         }
       } catch(e2) {}
@@ -202,10 +207,15 @@ const INJECTED_JS = `
     var p = origFetch.apply(this, arguments);
     p.then(function(res) {
       try { var clone = res.clone(); clone.text().then(function(t){ scanText(t, url); }).catch(function(){}); } catch(e) {}
-      // License server detection via fetch
+      // License server detection via fetch — exclude analytics
       try {
-        var ul = url.toLowerCase();
-        if (url && (ul.indexOf('license') !== -1 || ul.indexOf('fps') !== -1 || ul.indexOf('fairplay') !== -1 || ul.indexOf('drm') !== -1 || ul.indexOf('keydelivery') !== -1 || ul.indexOf('widevine') !== -1)) {
+        var ul2 = url.toLowerCase();
+        var isAnal = ul2.indexOf('google-analytics') !== -1 || ul2.indexOf('doubleclick') !== -1
+          || ul2.indexOf('analytics') !== -1 || ul2.indexOf('tracking') !== -1 || ul2.indexOf('gtag') !== -1;
+        if (!isAnal && url && (ul2.indexOf('license') !== -1 || ul2.indexOf('fairplay') !== -1
+          || ul2.indexOf('/drm/') !== -1 || ul2.indexOf('keydelivery') !== -1
+          || ul2.indexOf('widevine') !== -1 || ul2.indexOf('keyserver') !== -1
+          || ul2.indexOf('/key/') !== -1 || ul2.indexOf('ckc') !== -1)) {
           post({ type: 'fps_license', url: url, status: res.status });
         }
       } catch(e2) {}
