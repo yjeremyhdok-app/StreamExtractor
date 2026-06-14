@@ -342,7 +342,7 @@ const INJECTED_JS = `
                         var sIdx = str2.indexOf('skd://');
                         if (sIdx !== -1) {
                           contentId = str2.substring(sIdx);
-                          var nIdx = contentId.indexOf('\x00');
+                          var nIdx = contentId.indexOf(String.fromCharCode(0));
                           if (nIdx !== -1) contentId = contentId.slice(0, nIdx);
                           contentId = contentId.trim();
                         }
@@ -386,11 +386,11 @@ const INJECTED_JS = `
       var dstr = '';
       try { dstr = new TextDecoder('utf-8',{fatal:false}).decode(u8); } catch(e) {}
       var di = dstr.indexOf('skd://');
-      if (di !== -1) { var de = dstr.indexOf('\x00',di); return dstr.slice(di, de !== -1 ? de : undefined).trim(); }
+      if (di !== -1) { var de = dstr.indexOf(String.fromCharCode(0),di); return dstr.slice(di, de !== -1 ? de : undefined).trim(); }
       var lat = '';
       for (var _li=0;_li<Math.min(u8.length,512);_li++) lat += String.fromCharCode(u8[_li]);
       var li2 = lat.indexOf('skd://');
-      if (li2 !== -1) { var le2 = lat.indexOf('\x00',li2); return lat.slice(li2, le2 !== -1 ? le2 : undefined).trim(); }
+      if (li2 !== -1) { var le2 = lat.indexOf(String.fromCharCode(0),li2); return lat.slice(li2, le2 !== -1 ? le2 : undefined).trim(); }
     } catch(e) {}
     return '';
   };
