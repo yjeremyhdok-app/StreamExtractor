@@ -300,6 +300,7 @@ function streamColor(type: string) {
   if (type === "m3u8") return "#00d4ff";
   if (type === "dash") return "#f59e0b";
   if (type === "mp4") return "#10b981";
+  if (type === "ws") return "#f97316";
   return "#6b7280";
 }
 function keyColor(method: string) {
@@ -309,6 +310,21 @@ function keyColor(method: string) {
   if (l.includes("fairplay")) return "#ef4444";
   if (l.includes("clearkey")) return "#f59e0b";
   return "#6b7280";
+}
+
+/** Rút gọn URL để hiển thị: chỉ lấy host + tên file cuối */
+function shortUrl(url: string): string {
+  try {
+    const u = new URL(url);
+    const host = u.hostname.replace(/^www\./, "");
+    const parts = u.pathname.split("/").filter(Boolean);
+    const file = parts[parts.length - 1] || "";
+    // Nếu file quá dài, cắt bớt
+    const shortFile = file.length > 28 ? file.slice(0, 12) + "…" + file.slice(-10) : file;
+    return host + (shortFile ? "/" + shortFile : u.pathname);
+  } catch {
+    return url.slice(0, 40);
+  }
 }
 
 // ─── Web fallback ─────────────────────────────────────────────────────────────
@@ -530,12 +546,22 @@ function NativeBrowser() {
               renderItem={({ item }) => {
                 const c = streamColor(item.type);
                 return (
-                  <TouchableOpacity style={[styles.row, { backgroundColor: colors.background, borderColor: colors.border }]} onPress={() => copyText(item.url)} activeOpacity={0.75}>
-                    <View style={[styles.chip, { backgroundColor: c + "22", borderColor: c }]}>
+                  <TouchableOpacity
+                    style={[styles.row, { backgroundColor: colors.background, borderColor: colors.border }]}
+                    onPress={() => copyText(item.url)}
+                    activeOpacity={0.75}
+                  >
+                    <View style={[styles.chip, { backgroundColor: c + "22", borderColor: c, flexShrink: 0 }]}>
                       <Text style={[styles.chipText, { color: c }]}>{item.type.toUpperCase()}</Text>
                     </View>
-                    <Text style={[styles.monoText, { color: colors.foreground }]} numberOfLines={1} ellipsizeMode="middle">{item.url}</Text>
-                    <Feather name="copy" size={15} color={colors.primary} />
+                    <View style={{ flex: 1, minWidth: 0 }}>
+                      <Text style={[styles.monoText, { color: colors.foreground }]} numberOfLines={1} ellipsizeMode="tail">
+                        {shortUrl(item.url)}
+                      </Text>
+                    </View>
+                    <View style={[styles.copyBtn, { backgroundColor: colors.primary + "20", flexShrink: 0 }]}>
+                      <Feather name="copy" size={14} color={colors.primary} />
+                    </View>
                   </TouchableOpacity>
                 );
               }}
@@ -635,7 +661,8 @@ const styles = StyleSheet.create({
   tabBtn: { flex: 1, paddingVertical: 10, alignItems: "center" },
   tabText: { fontFamily: "Inter_600SemiBold", fontSize: 13 },
 
-  row: { flexDirection: "row", alignItems: "center", gap: 8, borderWidth: 1, borderRadius: 10, padding: 10 },
+  row: { flexDirection: "row", alignItems: "center", gap: 8, borderWidth: 1, borderRadius: 10, padding: 10, overflow: "hidden" },
+  copyBtn: { width: 30, height: 30, borderRadius: 8, alignItems: "center", justifyContent: "center" },
   chip: { paddingHorizontal: 7, paddingVertical: 3, borderRadius: 5, borderWidth: 1 },
   chipText: { fontFamily: "Inter_700Bold", fontSize: 10 },
   monoText: { fontFamily: Platform.OS === "ios" ? "Menlo" : "monospace", fontSize: 12 },
