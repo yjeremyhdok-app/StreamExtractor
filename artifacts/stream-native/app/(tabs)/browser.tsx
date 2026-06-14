@@ -462,7 +462,7 @@ function NativeBrowser() {
               style={[styles.urlInput, { color: colors.foreground }]}
               value={inputUrl}
               onChangeText={setInputUrl}
-              onFocus={() => setInputUrl(url)}
+              onFocus={() => { /* keep current inputUrl */ }}
               onSubmitEditing={() => navigate(inputUrl)}
               placeholder="Nhập URL hoặc tìm kiếm..."
               placeholderTextColor={colors.mutedForeground}
@@ -502,7 +502,7 @@ function NativeBrowser() {
         onNavigationStateChange={(state) => {
           setCanGoBack(state.canGoBack);
           setCanGoForward(state.canGoForward);
-          if (state.url && state.url !== "about:blank") { setInputUrl(state.url); setUrl(state.url); }
+          if (state.url && state.url !== "about:blank") { setInputUrl(state.url); }
         }}
         onLoadStart={() => setLoading(true)}
         onLoadEnd={() => setLoading(false)}
