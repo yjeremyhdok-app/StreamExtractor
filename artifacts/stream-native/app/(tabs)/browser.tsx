@@ -35,10 +35,14 @@ const INJECTED_JS = `
   var detectedStreams = new Set();
   var detectedKeyUris = new Set();
   var mseSegmentBases = new Set();
+  var _xhrCount = 0; var _fetchCount = 0;
 
   function post(msg) {
     try { window.ReactNativeWebView.postMessage(JSON.stringify(msg)); } catch(e) {}
   }
+
+  // ── Diagnostic ping — confirms script is running ──
+  post({ type: 'ping', ts: Date.now() });
 
   // ── Stream URL helpers ──
   function isStream(url) {
@@ -161,6 +165,9 @@ const INJECTED_JS = `
     var origOpen = xhr.open.bind(xhr);
     xhr.open = function(method, url) {
       _url = String(url);
+      _xhrCount++;
+      // Post first 3 XHR URLs as debug (so we know interceptor fires)
+      if (_xhrCount <= 3) post({ type: 'net', kind: 'xhr', n: _xhrCount, url: _url.slice(0, 100) });
       sendStream(_url);
       return origOpen.apply(xhr, arguments);
     };
@@ -185,7 +192,12 @@ const INJECTED_JS = `
   var origFetch = window.fetch;
   window.__origFetch = origFetch;  // expose for key fetching below
   window.fetch = function(input, init) {
-    var url = typeof input === 'string' ? input : (input && input.url) || '';
+    var url = typeof input === 'string' ? input
+      : (input instanceof URL) ? input.href
+      : (input && input.url) || '';
+    _fetchCount++;
+    // Post first 3 fetch URLs as debug
+    if (_fetchCount <= 3) post({ type: 'net', kind: 'fetch', n: _fetchCount, url: url.slice(0, 100) });
     sendStream(url);
     var p = origFetch.apply(this, arguments);
     p.then(function(res) {
@@ -548,6 +560,8 @@ function NativeBrowser() {
   const [panelOpen, setPanelOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<"streams" | "keys">("streams");
   const panelAnim = useRef(new Animated.Value(0)).current;
+  const [jsActive, setJsActive] = useState(false);
+  const [netDebug, setNetDebug] = useState<{kind: string; url: string}[]>([]);
 
   const totalFound = links.length + keys.length;
 
@@ -561,6 +575,7 @@ function NativeBrowser() {
     }
     setUrl(nav); setInputUrl(nav);
     setLinks([]); setKeys([]);
+    setJsActive(false); setNetDebug([]);
     setPanelOpen(false);
     Animated.spring(panelAnim, { toValue: 0, useNativeDriver: false }).start();
   }, [panelAnim]);
@@ -568,9 +583,16 @@ function NativeBrowser() {
   const handleMessage = useCallback((event: { nativeEvent: { data: string } }) => {
     try {
       const data = JSON.parse(event.nativeEvent.data) as {
-        type: string; url?: string; kind?: string;
+        type: string; url?: string; kind?: string; n?: number;
         method?: string; keyUri?: string; keyHex?: string; iv?: string; label?: string;
       };
+
+      // ── Diagnostic messages ──
+      if (data.type === "ping") { setJsActive(true); return; }
+      if (data.type === "net") {
+        setNetDebug((prev) => prev.length < 6 ? [...prev, { kind: data.kind || "?", url: data.url || "" }] : prev);
+        return;
+      }
 
       if (data.type === "stream" && data.url) {
         Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
@@ -811,6 +833,19 @@ function NativeBrowser() {
                 </TouchableOpacity>
               );
             })}
+          </View>
+
+          {/* Debug diagnostic row */}
+          <View style={{ flexDirection: 'row', alignItems: 'center', paddingHorizontal: 12, paddingVertical: 4, gap: 8, flexWrap: 'wrap' }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+              <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: jsActive ? '#22c55e' : '#ef4444' }} />
+              <Text style={{ fontSize: 11, color: colors.mutedForeground }}>{jsActive ? 'JS ✓' : 'JS ?'}</Text>
+            </View>
+            {netDebug.map((d, i) => (
+              <Text key={i} style={{ fontSize: 10, color: '#6b7280', flexShrink: 1 }} numberOfLines={1}>
+                {d.kind.toUpperCase()}: {d.url.slice(0, 40)}
+              </Text>
+            ))}
           </View>
 
           {/* Streams list */}
