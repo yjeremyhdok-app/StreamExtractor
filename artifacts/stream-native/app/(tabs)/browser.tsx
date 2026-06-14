@@ -267,52 +267,46 @@ const INJECTED_JS = `
   setTimeout(domScan, 2000);
   setTimeout(domScan, 5000);
 
-  // ── 7. Full DRM Analysis Engine ──
-  try {
-    // Helper: ArrayBuffer → hex string
-    function bufToHexFull(buf) {
-      return Array.from(new Uint8Array(buf)).map(function(b){ return ('0'+b.toString(16)).slice(-2); }).join('');
-    }
-    // Helper: base64url → hex
-    function b64urlToHex(b64) {
-      try {
-        var b = b64.replace(/-/g,'+').replace(/_/g,'/');
-        while (b.length % 4) b += '=';
-        var bin = atob(b);
-        var hex = '';
-        for (var i=0;i<bin.length;i++) hex += ('0'+bin.charCodeAt(i).toString(16)).slice(-2);
-        return hex;
-      } catch(e) { return ''; }
-    }
-    // Helper: extract KID from PSSH box (v0/v1)
-    function extractKidsFromPSSH(ab) {
-      var kids = [];
-      try {
-        var dv = new DataView(ab instanceof ArrayBuffer ? ab : ab.buffer);
-        var off = 0;
-        while (off < dv.byteLength - 8) {
-          var boxSize = dv.getUint32(off);
-          var boxType = String.fromCharCode(dv.getUint8(off+4),dv.getUint8(off+5),dv.getUint8(off+6),dv.getUint8(off+7));
-          if (boxType === 'pssh' && boxSize > 32) {
-            var version = dv.getUint8(off + 8);
-            if (version >= 1) {
-              var kidCount = dv.getUint32(off + 28);
-              for (var k = 0; k < kidCount && k < 16; k++) {
-                var kidOff = off + 32 + k * 16;
-                var kid = '';
-                for (var j = 0; j < 16; j++) kid += ('0'+dv.getUint8(kidOff+j).toString(16)).slice(-2);
-                if (kids.indexOf(kid) === -1) kids.push(kid);
-              }
+  // ── 7. DRM Engine (var expressions — safe on all iOS JavaScriptCore versions) ──
+  var bufToHexFull = function(buf) {
+    return Array.from(new Uint8Array(buf)).map(function(b){ return ('0'+b.toString(16)).slice(-2); }).join('');
+  };
+  var b64urlToHex = function(b64) {
+    try {
+      var b = b64.replace(/-/g,'+').replace(/_/g,'/');
+      while (b.length % 4) b += '=';
+      var bin = atob(b); var hex = '';
+      for (var _i=0;_i<bin.length;_i++) hex += ('0'+bin.charCodeAt(_i).toString(16)).slice(-2);
+      return hex;
+    } catch(e) { return ''; }
+  };
+  var extractKidsFromPSSH = function(ab) {
+    var kids = [];
+    try {
+      var dv = new DataView(ab instanceof ArrayBuffer ? ab : ab.buffer);
+      var off = 0;
+      while (off < dv.byteLength - 8) {
+        var boxSize = dv.getUint32(off);
+        var boxType = String.fromCharCode(dv.getUint8(off+4),dv.getUint8(off+5),dv.getUint8(off+6),dv.getUint8(off+7));
+        if (boxType === 'pssh' && boxSize > 32) {
+          var ver = dv.getUint8(off + 8);
+          if (ver >= 1) {
+            var kidCount = dv.getUint32(off + 28);
+            for (var _k = 0; _k < kidCount && _k < 16; _k++) {
+              var kidOff = off + 32 + _k * 16;
+              var kid = '';
+              for (var _j = 0; _j < 16; _j++) kid += ('0'+dv.getUint8(kidOff+_j).toString(16)).slice(-2);
+              if (kids.indexOf(kid) === -1) kids.push(kid);
             }
           }
-          if (boxSize <= 0) break;
-          off += boxSize;
         }
-      } catch(e) {}
-      return kids;
-    }
-
-    // Intercept requestMediaKeySystemAccess to log key system
+        if (boxSize <= 0) break;
+        off += boxSize;
+      }
+    } catch(e) {}
+    return kids;
+  };
+  try {
     if (navigator.requestMediaKeySystemAccess) {
       var origRMKSA = navigator.requestMediaKeySystemAccess.bind(navigator);
       navigator.requestMediaKeySystemAccess = function(keySystem, configs) {
@@ -324,22 +318,20 @@ const INJECTED_JS = `
               var origCMKSession = mk.createSession.bind(mk);
               mk.createSession = function(sessionType) {
                 var session = origCMKSession(sessionType);
-
-                // Intercept generateRequest → extract KIDs from PSSH or skd:// URL
                 var origGR = session.generateRequest.bind(session);
                 session.generateRequest = function(initDataType, initData) {
                   try {
                     var ab = initData instanceof ArrayBuffer ? initData : (initData.buffer ? initData.buffer : initData);
                     var kids = extractKidsFromPSSH(ab);
                     var contentId = '';
-                    // For FairPlay: initDataType='skd', initData = raw skd:// URL bytes
                     if (initDataType === 'skd' || (kids.length === 0 && initData.byteLength < 512)) {
                       try {
-                        var str = new TextDecoder('utf-8', { fatal: false }).decode(ab);
-                        if (str.indexOf('skd://') !== -1) {
-                          contentId = str.substring(str.indexOf('skd://'));
-                          var nullIdx = contentId.indexOf('\u0000');
-                          if (nullIdx !== -1) contentId = contentId.slice(0, nullIdx);
+                        var str2 = new TextDecoder('utf-8',{fatal:false}).decode(ab);
+                        var sIdx = str2.indexOf('skd://');
+                        if (sIdx !== -1) {
+                          contentId = str2.substring(sIdx);
+                          var nIdx = contentId.indexOf('\x00');
+                          if (nIdx !== -1) contentId = contentId.slice(0, nIdx);
                           contentId = contentId.trim();
                         }
                       } catch(e2) {}
@@ -348,24 +340,21 @@ const INJECTED_JS = `
                   } catch(e) {}
                   return origGR(initDataType, initData);
                 };
-
-                // Intercept update → parse ClearKey response
                 var origUpdate = session.update.bind(session);
                 session.update = function(response) {
                   try {
-                    var text = new TextDecoder().decode(response instanceof ArrayBuffer ? response : response.buffer || response);
-                    var json = JSON.parse(text);
-                    if (json.keys && Array.isArray(json.keys)) {
-                      json.keys.forEach(function(k) {
-                        var keyHex = k.k ? b64urlToHex(k.k) : '';
-                        var kidHex = k.kid ? b64urlToHex(k.kid) : '';
+                    var rtext = new TextDecoder().decode(response instanceof ArrayBuffer ? response : response.buffer || response);
+                    var rjson = JSON.parse(rtext);
+                    if (rjson.keys && Array.isArray(rjson.keys)) {
+                      rjson.keys.forEach(function(rk) {
+                        var keyHex = rk.k ? b64urlToHex(rk.k) : '';
+                        var kidHex = rk.kid ? b64urlToHex(rk.kid) : '';
                         if (keyHex) post({ type: 'clearkey', kidHex: kidHex, keyHex: keyHex });
                       });
                     }
                   } catch(e) {}
                   return origUpdate(response);
                 };
-
                 return session;
               };
               return mk;
@@ -378,75 +367,47 @@ const INJECTED_JS = `
     }
   } catch(e) {}
 
-  // ── 7b. WebKit FairPlay Legacy API (iOS Safari / WKWebView) ──
+  // ── 7b. WebKit FairPlay (var expressions — no function declarations in blocks) ──
+  var decodeFPSContentId = function(data) {
+    try {
+      var u8 = data instanceof Uint8Array ? data : new Uint8Array(data.buffer || data);
+      var dstr = '';
+      try { dstr = new TextDecoder('utf-8',{fatal:false}).decode(u8); } catch(e) {}
+      var di = dstr.indexOf('skd://');
+      if (di !== -1) { var de = dstr.indexOf('\x00',di); return dstr.slice(di, de !== -1 ? de : undefined).trim(); }
+      var lat = '';
+      for (var _li=0;_li<Math.min(u8.length,512);_li++) lat += String.fromCharCode(u8[_li]);
+      var li2 = lat.indexOf('skd://');
+      if (li2 !== -1) { var le2 = lat.indexOf('\x00',li2); return lat.slice(li2, le2 !== -1 ? le2 : undefined).trim(); }
+    } catch(e) {}
+    return '';
+  };
   try {
-    // Helper to decode FairPlay initData → content ID
-    function decodeFPSContentId(data) {
-      try {
-        // initData may be Uint8Array or ArrayBuffer
-        var u8 = data instanceof Uint8Array ? data : new Uint8Array(data.buffer || data);
-        // Try UTF-8 decode
-        var str = '';
-        try { str = new TextDecoder('utf-8', { fatal: false }).decode(u8); } catch(e) {}
-        // Find skd:// URL
-        var idx = str.indexOf('skd://');
-        if (idx !== -1) {
-          var end = str.indexOf('\u0000', idx);
-          return str.slice(idx, end !== -1 ? end : undefined).trim();
-        }
-        // Try Latin-1 decode
-        var lat = '';
-        for (var i = 0; i < Math.min(u8.length, 512); i++) lat += String.fromCharCode(u8[i]);
-        var idx2 = lat.indexOf('skd://');
-        if (idx2 !== -1) return lat.slice(idx2, lat.indexOf('\u0000', idx2) !== -1 ? lat.indexOf('\u0000', idx2) : undefined).trim();
-      } catch(e) {}
-      return '';
-    }
-
-    // Attach webkitneedkey listener directly on <video> elements via MutationObserver
-    // (safer than overriding EventTarget.prototype.addEventListener which breaks XHR events)
     var _watchedVideos = new WeakSet();
-    function watchVideo(v) {
+    var _watchVideo = function(v) {
       if (_watchedVideos.has(v)) return;
       _watchedVideos.add(v);
       v.addEventListener('webkitneedkey', function(e) {
-        try {
-          var cid = decodeFPSContentId(e.initData);
-          post({ type: 'fps_needkey', contentId: cid });
-        } catch(ex) {}
+        try { post({ type: 'fps_needkey', contentId: decodeFPSContentId(e.initData) }); } catch(ex) {}
       });
-    }
-    // Watch existing videos
-    var existing = document.querySelectorAll('video');
-    for (var vi = 0; vi < existing.length; vi++) watchVideo(existing[vi]);
-    // Watch future videos via MutationObserver
-    try {
-      new MutationObserver(function(mutations) {
-        mutations.forEach(function(m) {
-          m.addedNodes.forEach(function(node) {
-            if (node.tagName === 'VIDEO') watchVideo(node);
-            if (node.querySelectorAll) {
-              var vids = node.querySelectorAll('video');
-              for (var i = 0; i < vids.length; i++) watchVideo(vids[i]);
-            }
-          });
+    };
+    var _existingVids = document.querySelectorAll('video');
+    for (var _vi=0;_vi<_existingVids.length;_vi++) _watchVideo(_existingVids[_vi]);
+    new MutationObserver(function(muts) {
+      muts.forEach(function(m) {
+        m.addedNodes.forEach(function(node) {
+          if (node.tagName === 'VIDEO') _watchVideo(node);
+          if (node.querySelectorAll) { var vs=node.querySelectorAll('video'); for(var _vj=0;_vj<vs.length;_vj++) _watchVideo(vs[_vj]); }
         });
-      }).observe(document.documentElement, { childList: true, subtree: true });
-    } catch(e) {}
-
-    // Intercept webkitSetMediaKeys to capture the key system in use
+      });
+    }).observe(document.documentElement, { childList:true, subtree:true });
     if (typeof HTMLMediaElement !== 'undefined' && HTMLMediaElement.prototype.webkitSetMediaKeys) {
       var origWSMK = HTMLMediaElement.prototype.webkitSetMediaKeys;
       HTMLMediaElement.prototype.webkitSetMediaKeys = function(keys) {
-        try {
-          if (keys && keys.keySystem) {
-            post({ type: 'key', method: keys.keySystem, keyUri: '', keyHex: '', iv: '', label: 'WebKit DRM: ' + keys.keySystem });
-          }
-        } catch(ex) {}
+        try { if (keys && keys.keySystem) post({ type:'key', method:keys.keySystem, keyUri:'', keyHex:'', iv:'', label:'WebKit DRM: '+keys.keySystem }); } catch(ex) {}
         return origWSMK.apply(this, arguments);
       };
     }
-
   } catch(e) {}
 
   // ── 8. MSE — Media Source Extensions (bắt link ẩn qua SourceBuffer) ──
