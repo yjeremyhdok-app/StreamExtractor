@@ -18,8 +18,10 @@ interface DetectedKey {
   method: string;   // AES-128 | SAMPLE-AES | clearkey | widevine | fairplay
   keyUri: string;   // URI from #EXT-X-KEY or license server
   keyHex: string;   // actual key bytes as hex (if captured)
+  kidHex: string;   // Key ID hex (from PSSH or ClearKey)
   iv: string;       // IV from #EXT-X-KEY if present
   label: string;    // human-readable description
+  kids: string[];   // KIDs from PSSH (may be multiple)
 }
 
 // ─── Injected JS ──────────────────────────────────────────────────────────────
@@ -223,13 +225,100 @@ const INJECTED_JS = `
   var sc = setInterval(function(){ if(window.shaka){ patchShaka(); clearInterval(sc); } }, 200);
   setTimeout(function(){ clearInterval(sc); }, 30000);
 
-  // ── 7. EME — intercept license requests (Widevine/FairPlay) ──
+  // ── 7. Full DRM Analysis Engine ──
   try {
+    // Helper: ArrayBuffer → hex string
+    function bufToHexFull(buf) {
+      return Array.from(new Uint8Array(buf)).map(function(b){ return ('0'+b.toString(16)).slice(-2); }).join('');
+    }
+    // Helper: base64url → hex
+    function b64urlToHex(b64) {
+      try {
+        var b = b64.replace(/-/g,'+').replace(/_/g,'/');
+        while (b.length % 4) b += '=';
+        var bin = atob(b);
+        var hex = '';
+        for (var i=0;i<bin.length;i++) hex += ('0'+bin.charCodeAt(i).toString(16)).slice(-2);
+        return hex;
+      } catch(e) { return ''; }
+    }
+    // Helper: extract KID from PSSH box (v0/v1)
+    function extractKidsFromPSSH(ab) {
+      var kids = [];
+      try {
+        var dv = new DataView(ab instanceof ArrayBuffer ? ab : ab.buffer);
+        var off = 0;
+        while (off < dv.byteLength - 8) {
+          var boxSize = dv.getUint32(off);
+          var boxType = String.fromCharCode(dv.getUint8(off+4),dv.getUint8(off+5),dv.getUint8(off+6),dv.getUint8(off+7));
+          if (boxType === 'pssh' && boxSize > 32) {
+            var version = dv.getUint8(off + 8);
+            if (version >= 1) {
+              var kidCount = dv.getUint32(off + 28);
+              for (var k = 0; k < kidCount && k < 16; k++) {
+                var kidOff = off + 32 + k * 16;
+                var kid = '';
+                for (var j = 0; j < 16; j++) kid += ('0'+dv.getUint8(kidOff+j).toString(16)).slice(-2);
+                if (kids.indexOf(kid) === -1) kids.push(kid);
+              }
+            }
+          }
+          if (boxSize <= 0) break;
+          off += boxSize;
+        }
+      } catch(e) {}
+      return kids;
+    }
+
+    // Intercept requestMediaKeySystemAccess to log key system
     if (navigator.requestMediaKeySystemAccess) {
       var origRMKSA = navigator.requestMediaKeySystemAccess.bind(navigator);
       navigator.requestMediaKeySystemAccess = function(keySystem, configs) {
-        post({ type: 'key', method: keySystem, keyUri: '', keyHex: '', iv: '', label: 'DRM: ' + keySystem });
-        return origRMKSA(keySystem, configs);
+        var p = origRMKSA(keySystem, configs);
+        p.then(function(access) {
+          var origCMKS = access.createMediaKeys.bind(access);
+          access.createMediaKeys = function() {
+            return origCMKS().then(function(mk) {
+              var origCMKSession = mk.createSession.bind(mk);
+              mk.createSession = function(sessionType) {
+                var session = origCMKSession(sessionType);
+
+                // Intercept generateRequest → extract KIDs from PSSH
+                var origGR = session.generateRequest.bind(session);
+                session.generateRequest = function(initDataType, initData) {
+                  try {
+                    var kids = extractKidsFromPSSH(initData);
+                    var psshHex = bufToHexFull(initData instanceof ArrayBuffer ? initData : initData.buffer || initData);
+                    post({ type: 'drm', keySystem: keySystem, initDataType: initDataType, kids: kids, psshHex: psshHex.slice(0,128) });
+                  } catch(e) {}
+                  return origGR(initDataType, initData);
+                };
+
+                // Intercept update → parse ClearKey response
+                var origUpdate = session.update.bind(session);
+                session.update = function(response) {
+                  try {
+                    var text = new TextDecoder().decode(response instanceof ArrayBuffer ? response : response.buffer || response);
+                    var json = JSON.parse(text);
+                    if (json.keys && Array.isArray(json.keys)) {
+                      json.keys.forEach(function(k) {
+                        var keyHex = k.k ? b64urlToHex(k.k) : '';
+                        var kidHex = k.kid ? b64urlToHex(k.kid) : '';
+                        if (keyHex) post({ type: 'clearkey', kidHex: kidHex, keyHex: keyHex });
+                      });
+                    }
+                  } catch(e) {}
+                  return origUpdate(response);
+                };
+
+                return session;
+              };
+              return mk;
+            });
+          };
+          return access;
+        }).catch(function(){});
+        return p;
       };
     }
   } catch(e) {}
@@ -415,7 +504,6 @@ function NativeBrowser() {
         setKeys((prev) => {
           const existing = prev.find((k) => k.keyUri === data.keyUri && k.method === data.method);
           if (existing) {
-            // Update keyHex if we now have it
             if (data.keyHex && !existing.keyHex) {
               return prev.map((k) => k === existing ? { ...k, keyHex: data.keyHex! } : k);
             }
@@ -425,8 +513,10 @@ function NativeBrowser() {
             method: data.method || "unknown",
             keyUri: data.keyUri || "",
             keyHex: data.keyHex || "",
+            kidHex: "",
             iv: data.iv || "",
             label: data.label || data.method || "key",
+            kids: [],
           };
           const next = [entry, ...prev];
           if (!panelOpen) {
@@ -435,6 +525,52 @@ function NativeBrowser() {
             Animated.spring(panelAnim, { toValue: 1, useNativeDriver: false, tension: 80, friction: 12 }).start();
           }
           return next;
+        });
+      }
+
+      // EME DRM analysis — KIDs from PSSH
+      if (data.type === "drm") {
+        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+        setKeys((prev) => {
+          const ks = (data as any).keySystem as string || "unknown";
+          const kidsArr: string[] = (data as any).kids || [];
+          const existing = prev.find((k) => k.method === ks && k.label.startsWith("DRM:"));
+          if (existing) {
+            // Merge new KIDs in
+            const merged = [...new Set([...existing.kids, ...kidsArr])];
+            return prev.map((k) => k === existing ? { ...k, kids: merged } : k);
+          }
+          const entry: DetectedKey = {
+            method: ks, keyUri: "", keyHex: "", kidHex: "",
+            iv: "", label: "DRM: " + ks, kids: kidsArr,
+          };
+          const next = [entry, ...prev];
+          if (!panelOpen) {
+            setPanelOpen(true); setActiveTab("keys");
+            Animated.spring(panelAnim, { toValue: 1, useNativeDriver: false, tension: 80, friction: 12 }).start();
+          }
+          return next;
+        });
+      }
+
+      // EME ClearKey — actual key+KID captured from license response
+      if (data.type === "clearkey") {
+        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Heavy);
+        setKeys((prev) => {
+          const kh = (data as any).keyHex as string || "";
+          const kid = (data as any).kidHex as string || "";
+          // Try to match an existing ClearKey / drm entry by KID
+          const existing = prev.find((k) =>
+            (k.method.toLowerCase().includes("clearkey") || k.label.startsWith("DRM:")) && kid && k.kids.includes(kid)
+          );
+          if (existing) {
+            return prev.map((k) => k === existing ? { ...k, keyHex: kh, kidHex: kid } : k);
+          }
+          const entry: DetectedKey = {
+            method: "ClearKey", keyUri: "", keyHex: kh, kidHex: kid,
+            iv: "", label: "ClearKey (key extracted ✓)", kids: kid ? [kid] : [],
+          };
+          return [entry, ...prev];
         });
       }
     } catch { /* ignore */ }
@@ -586,15 +722,33 @@ function NativeBrowser() {
               )}
               {keys.map((k, i) => {
                 const c = keyColor(k.method);
+                const isDrm = k.method.toLowerCase().includes("fps") ||
+                              k.method.toLowerCase().includes("fairplay") ||
+                              k.method.toLowerCase().includes("widevine") ||
+                              k.label.includes("DRM:");
+                const isAes = k.method.toLowerCase().includes("aes");
+                const isClearKey = k.method.toLowerCase().includes("clearkey") || k.label.toLowerCase().includes("clearkey");
+                // Build ffmpeg command for AES-128 streams (if we have key + matching stream)
+                const firstStream = links[0]?.url || "";
+                const ffmpegCmd = isAes && k.keyHex && firstStream
+                  ? `ffmpeg -allowed_extensions ALL -protocol_whitelist file,http,https,tcp,tls,crypto -key_info_file key.info -i "${firstStream}" -c copy out.mp4`
+                  : "";
+                // Build mp4decrypt / shaka-packager style command for ClearKey
+                const clearKeyCmd = isClearKey && k.keyHex && k.kidHex
+                  ? `mp4decrypt --key ${k.kidHex}:${k.keyHex} encrypted.mp4 decrypted.mp4`
+                  : (isClearKey && k.keyHex && k.kids[0]
+                  ? `mp4decrypt --key ${k.kids[0]}:${k.keyHex} encrypted.mp4 decrypted.mp4`
+                  : "");
                 return (
                   <View key={i} style={[styles.keyCard, { backgroundColor: colors.background, borderColor: c + "60" }]}>
                     <View style={styles.keyHeader}>
                       <View style={[styles.chip, { backgroundColor: c + "22", borderColor: c }]}>
-                        <Text style={[styles.chipText, { color: c }]}>{k.method}</Text>
+                        <Text style={[styles.chipText, { color: c }]}>{k.method.length > 20 ? k.method.slice(0,18)+"…" : k.method}</Text>
                       </View>
-                      <Text style={[styles.keyLabel, { color: colors.mutedForeground }]}>{k.label}</Text>
+                      <Text style={[styles.keyLabel, { color: colors.mutedForeground }]} numberOfLines={1}>{k.label}</Text>
                     </View>
 
+                    {/* Key hex — AES-128 / ClearKey */}
                     {!!k.keyHex && (
                       <TouchableOpacity style={[styles.keyValueRow, { borderColor: colors.border }]} onPress={() => copyText(k.keyHex)}>
                         <Text style={[styles.keyValueLabel, { color: colors.mutedForeground }]}>KEY</Text>
@@ -602,6 +756,24 @@ function NativeBrowser() {
                         <Feather name="copy" size={13} color={colors.primary} />
                       </TouchableOpacity>
                     )}
+
+                    {/* KID — from ClearKey or PSSH */}
+                    {!!k.kidHex && (
+                      <TouchableOpacity style={[styles.keyValueRow, { borderColor: colors.border }]} onPress={() => copyText(k.kidHex)}>
+                        <Text style={[styles.keyValueLabel, { color: colors.mutedForeground }]}>KID</Text>
+                        <Text style={[styles.monoText, { color: "#06b6d4", flex: 1 }]} numberOfLines={1} ellipsizeMode="middle">{k.kidHex}</Text>
+                        <Feather name="copy" size={13} color={colors.primary} />
+                      </TouchableOpacity>
+                    )}
+
+                    {/* Multiple KIDs from PSSH */}
+                    {k.kids.filter(kid => kid !== k.kidHex).map((kid, ki) => (
+                      <TouchableOpacity key={ki} style={[styles.keyValueRow, { borderColor: colors.border }]} onPress={() => copyText(kid)}>
+                        <Text style={[styles.keyValueLabel, { color: colors.mutedForeground }]}>KID{ki + (k.kidHex ? 2 : 1)}</Text>
+                        <Text style={[styles.monoText, { color: "#06b6d4", flex: 1 }]} numberOfLines={1} ellipsizeMode="middle">{kid}</Text>
+                        <Feather name="copy" size={13} color={colors.primary} />
+                      </TouchableOpacity>
+                    ))}
 
                     {!!k.iv && (
                       <TouchableOpacity style={[styles.keyValueRow, { borderColor: colors.border }]} onPress={() => copyText(k.iv)}>
@@ -619,12 +791,45 @@ function NativeBrowser() {
                       </TouchableOpacity>
                     )}
 
+                    {/* ffmpeg decrypt command for AES-128 */}
+                    {!!ffmpegCmd && (
+                      <TouchableOpacity
+                        style={[styles.cmdBox, { borderColor: "#22c55e44", backgroundColor: "#22c55e11" }]}
+                        onPress={() => copyText(ffmpegCmd)}
+                      >
+                        <Text style={[styles.keyValueLabel, { color: "#22c55e" }]}>FFMPEG</Text>
+                        <Text style={[styles.monoText, { color: "#22c55e", flex: 1, fontSize: 10 }]} numberOfLines={2}>{ffmpegCmd}</Text>
+                        <Feather name="copy" size={13} color="#22c55e" />
+                      </TouchableOpacity>
+                    )}
+
+                    {/* mp4decrypt command for ClearKey */}
+                    {!!clearKeyCmd && (
+                      <TouchableOpacity
+                        style={[styles.cmdBox, { borderColor: "#a855f744", backgroundColor: "#a855f711" }]}
+                        onPress={() => copyText(clearKeyCmd)}
+                      >
+                        <Text style={[styles.keyValueLabel, { color: "#a855f7" }]}>DECRYPT</Text>
+                        <Text style={[styles.monoText, { color: "#a855f7", flex: 1, fontSize: 10 }]} numberOfLines={2}>{clearKeyCmd}</Text>
+                        <Feather name="copy" size={13} color="#a855f7" />
+                      </TouchableOpacity>
+                    )}
+
+                    {/* Status hint */}
                     {!k.keyHex && (
                       <Text style={[styles.keyHint, { color: colors.mutedForeground }]}>
-                        {k.method.toLowerCase().includes("widevine") || k.method.toLowerCase().includes("fairplay") || k.method.toLowerCase().includes("fps") || k.label.includes("DRM")
-                          ? "⚠️ DRM cứng — không thể lấy key bytes"
+                        {isDrm && k.kids.length === 0
+                          ? "⚠️ DRM cứng — chưa lấy được KID/key. Hãy nhấn play để kích hoạt EME."
+                          : isDrm && k.kids.length > 0
+                          ? `🔑 Đã bắt ${k.kids.length} KID — cần license server key để giải mã`
                           : "⏳ Đang fetch key... (tối đa 5s)"}
                       </Text>
+                    )}
+                    {isClearKey && !!k.keyHex && (
+                      <Text style={[styles.keyHint, { color: "#22c55e" }]}>✅ Key lấy được — có thể giải mã video</Text>
+                    )}
+                    {isAes && !!k.keyHex && (
+                      <Text style={[styles.keyHint, { color: "#22c55e" }]}>✅ AES-128 key — dùng ffmpeg để tải/giải mã</Text>
                     )}
                   </View>
                 );
@@ -675,4 +880,5 @@ const styles = StyleSheet.create({
   keyValueRow: { flexDirection: "row", alignItems: "center", gap: 8, borderTopWidth: StyleSheet.hairlineWidth, paddingTop: 8 },
   keyValueLabel: { fontFamily: "Inter_700Bold", fontSize: 10, width: 30 },
   keyHint: { fontFamily: "Inter_400Regular", fontSize: 12, marginTop: 4 },
+  cmdBox: { flexDirection: "row", alignItems: "flex-start", gap: 8, borderWidth: 1, borderRadius: 8, padding: 8 },
 });
