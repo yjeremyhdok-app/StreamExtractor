@@ -241,6 +241,32 @@ const INJECTED_JS = `
   var sc = setInterval(function(){ if(window.shaka){ patchShaka(); clearInterval(sc); } }, 200);
   setTimeout(function(){ clearInterval(sc); }, 30000);
 
+  // ── 6b. DOM scan on load — bắt src có sẵn trong HTML ──
+  function domScan() {
+    try {
+      // video/source[src]
+      var els = document.querySelectorAll('video[src],source[src]');
+      for (var i = 0; i < els.length; i++) sendStream(els[i].getAttribute('src') || '');
+      // scan all script[type=application/json] & __NEXT_DATA__ etc.
+      var scripts = document.querySelectorAll('script');
+      for (var j = 0; j < scripts.length; j++) {
+        var t = scripts[j].textContent || '';
+        if (t.length > 20 && t.length < 500000) scanText(t, window.location.href);
+      }
+      // scan meta tags with content URLs
+      var metas = document.querySelectorAll('meta[content]');
+      for (var k = 0; k < metas.length; k++) sendStream(metas[k].getAttribute('content') || '');
+    } catch(e) {}
+  }
+  // Run after DOM ready + again after 2s for SPAs
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', domScan);
+  } else {
+    domScan();
+  }
+  setTimeout(domScan, 2000);
+  setTimeout(domScan, 5000);
+
   // ── 7. Full DRM Analysis Engine ──
   try {
     // Helper: ArrayBuffer → hex string
